@@ -29,8 +29,8 @@ jobs:
       run:
         working-directory: backend
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.11"
           cache: pip
@@ -49,8 +49,8 @@ jobs:
       run:
         working-directory: frontend-new
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
         with:
           node-version: "20"
           cache: npm
@@ -64,7 +64,7 @@ jobs:
     needs: [backend-tests, frontend-build]
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: Validate compose file
         run: docker compose config -q
       - name: Build images
@@ -78,13 +78,23 @@ jobs:
             sleep 5
           done
           docker compose ps; docker compose logs --tail=200 backend; exit 1
+      - name: Wait for Spark workers to register
+        run: |
+          for i in $(seq 1 36); do
+            n=$(curl -fs http://localhost:8080/json/ | python3 -c "import sys,json; print(sum(w['state']=='ALIVE' for w in json.load(sys.stdin)['workers']))" 2>/dev/null || echo 0)
+            echo "alive workers: $n"; [ "$n" -ge 2 ] && exit 0
+            sleep 5
+          done
+          docker compose logs --tail=100 spark-master spark-worker-1; exit 1
       - name: Smoke test every pillar
         run: python3 scripts/e2e_smoke.py --base http://localhost:8000
       - name: Smoke test through the web UI's nginx proxy
         run: python3 scripts/e2e_smoke.py --base http://localhost:3000 --only core
       - name: Logs on failure
         if: failure()
-        run: docker compose ps && docker compose logs --tail=300
+        run: |
+          docker compose ps
+          docker compose logs --tail=300
       - name: Tear down
         if: always()
         run: docker compose down -v

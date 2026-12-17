@@ -1,7 +1,7 @@
 """
 Demonstrates genuine Delta Lake semantics (ACID transactions, schema enforcement, time
-travel, MERGE) - this is real Delta Lake via the `delta-spark` package, auto-attached to
-every spark_submit/sql task by task_runners.py, not a reimplementation.
+travel, MERGE) - this is real Delta Lake via the `delta-spark` package, baked into the
+images so it is on the classpath of every spark_submit/sql task, not a reimplementation.
 
 Run as a spark_submit task with:
   command: /jobs/delta_example.py

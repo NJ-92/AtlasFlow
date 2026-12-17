@@ -1,0 +1,22 @@
+# Secrets: never commit these
+.env
+*.key
+VENDOR-SECRET/
+
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+venv/
+
+# Frontend
+node_modules/
+frontend-new/dist/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/

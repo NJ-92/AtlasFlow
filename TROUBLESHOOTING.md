@@ -35,23 +35,21 @@ docker compose up -d
 
 ---
 
-## `maven_reachable: false`
+## `maven_reachable: no` or `delta_jars_present: false`
 
-**Cause**: every Spark job needs the Delta Lake packages. If your network blocks
-`repo1.maven.org` (corporate proxy, firewall, offline machine), *every* Spark-backed
-feature fails.
+Since v0.9.1 the Delta Lake and PostgreSQL JDBC jars are downloaded **once, at image
+build time** (checksum-verified, see `backend/fetch_jars.py` and `spark/fetch_jars.py`)
+and baked into the images. Running AtlasFlow does not need Maven Central, except for
+MySQL ingestion, whose GPL driver is fetched on first use. So `maven_reachable: no` is
+only a problem if you ingest from MySQL.
 
-**Fix options**:
-- Allow `repo1.maven.org` through your proxy/firewall, then rebuild so packages are
-  cached into the image: `docker compose build --no-cache backend`
-- If you're behind a proxy, add it to `docker-compose.yml` under the `backend` service:
-  ```yaml
-  environment:
-    HTTP_PROXY: http://your-proxy:port
-    HTTPS_PROXY: http://your-proxy:port
-  ```
-- The build now pre-downloads these packages and caches them in a shared `ivy-cache`
-  volume, so this only has to succeed **once**.
+**`delta_jars_present: false`** means the backend image was built by an older version.
+Rebuild it: `docker compose build backend spark-master` then `docker compose up -d`.
+
+**If the build itself fails downloading jars** (corporate proxy, firewall, offline):
+- Allow `repo1.maven.org`, or pass your proxy to the build:
+  `docker compose build --build-arg HTTPS_PROXY=http://your-proxy:port`
+- Or use an internal Maven mirror: `docker compose build --build-arg MAVEN_REPO_URL=https://your-mirror/maven2`
 
 ---
 

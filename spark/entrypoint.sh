@@ -3,7 +3,10 @@
 # autoscaler can clone a worker by copying its environment).
 set -euo pipefail
 MASTER_URL="${SPARK_MASTER_URL:-spark://spark-master:7077}"
-DELTA_PKG="${SPARK_DELTA_PACKAGES:-io.delta:delta-spark_2.12:3.2.0}"
+# Delta Lake jars are baked into $SPARK_HOME/jars. SPARK_EXTRA_PACKAGES (comma-separated
+# Maven coordinates) is an optional escape hatch for adding more at startup.
+PKG_ARGS=()
+if [ -n "${SPARK_EXTRA_PACKAGES:-}" ]; then PKG_ARGS=(--packages "$SPARK_EXTRA_PACKAGES"); fi
 
 case "${SPARK_MODE:-}" in
   master)
@@ -18,7 +21,7 @@ case "${SPARK_MODE:-}" in
   thrift)
     exec spark-submit --class org.apache.spark.sql.hive.thriftserver.HiveThriftServer2 \
       --name "AtlasFlow Thrift Server" --master "$MASTER_URL" \
-      --packages "$DELTA_PKG" \
+      "${PKG_ARGS[@]}" \
       --conf spark.sql.extensions=io.delta.sql.DeltaSparkSessionExtension \
       --conf spark.sql.catalog.spark_catalog=org.apache.spark.sql.delta.catalog.DeltaCatalog \
       --conf spark.sql.warehouse.dir=/data/warehouse \

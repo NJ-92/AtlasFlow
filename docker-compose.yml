@@ -145,8 +145,7 @@ services:
       # --- data platform integrations available to every task ---
       MLFLOW_TRACKING_URI: http://mlflow:5000
       ATLASFLOW_VOLUMES_ROOT: /data/volumes
-      # Delta Lake packages auto-attached to every spark_submit task - see task_runners.py
-      SPARK_DELTA_PACKAGES: io.delta:delta-spark_2.12:3.2.0
+      # Delta Lake + Postgres JDBC jars are baked into the images (backend/fetch_jars.py).
       # Per-job share of the Spark cluster (2 workers x 2 cores by default; the Thrift
       # server keeps 1). Raise these together with SPARK_WORKER_CORES on bigger hosts.
       ATLASFLOW_SPARK_JOB_MAX_CORES: ${ATLASFLOW_SPARK_JOB_MAX_CORES:-2}

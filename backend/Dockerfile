@@ -30,15 +30,12 @@ COPY app ./app
 # The MySQL JDBC driver (GPLv2 + Universal FOSS Exception) is deliberately NOT baked into
 # the image; it is downloaded from Maven Central the first time someone ingests from MySQL.
 # See LICENSES/THIRD_PARTY_NOTICES.md.
-# Pre-resolve Spark/Delta Lake's Maven packages at build time instead of on every
-# request - makes the first real query/upload fast instead of a multi-minute (or
-# network-blocked) download. Prints a clear warning instead of failing the build if
-# Maven Central is unreachable at build time.
-RUN mkdir -p /jobs /root/.ivy2 && \
-    echo "pass" > /tmp/warm.py && \
-    (spark-submit --master local[1] \
-      --packages io.delta:delta-spark_2.12:3.2.0,org.postgresql:postgresql:42.7.3 \
-      /tmp/warm.py || echo "WARNING: could not pre-warm Spark packages at build time - first real query will download them instead, check network access to repo1.maven.org")
+# Delta Lake + Postgres JDBC jars go straight into pyspark's jars directory
+# (checksum-verified), so jobs, SQL and uploads never download from Maven at run time.
+# This fails the build loudly if Maven Central is unreachable, instead of failing later.
+ARG MAVEN_REPO_URL=https://repo1.maven.org/maven2
+COPY fetch_jars.py /tmp/fetch_jars.py
+RUN python /tmp/fetch_jars.py --pyspark && rm /tmp/fetch_jars.py && mkdir -p /jobs
 
 ENV PYTHONUNBUFFERED=1
 EXPOSE 8000

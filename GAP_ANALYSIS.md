@@ -26,7 +26,7 @@ An honest, categorized comparison. ✅ = present, ⚠️ = partially present / b
 | Databricks capability | AtlasFlow | Notes |
 |---|---|---|
 | Object storage (S3/ADLS/GCS) | ⚠️ | Local `lake-data` volume (MinIO removed for AGPL reasons); cloud object stores via Spark's S3A/ABFS connectors |
-| Delta Lake (ACID transactions, schema enforcement) | ✅ | Real `delta-spark` integration, auto-attached to every `spark_submit`/`sql` task — ACID writes, `MERGE`, schema enforcement |
+| Delta Lake (ACID transactions, schema enforcement) | ✅ | Real `delta-spark` integration, on the classpath of every `spark_submit`/`sql` task — ACID writes, `MERGE`, schema enforcement |
 | Time travel / `DESCRIBE HISTORY` | ✅ | Real Delta Lake feature — `versionAsOf` reads, full transaction history (see `spark_jobs/delta_example.py`) |
 | Auto Loader (incremental file ingestion) | ⚠️ | The Data tab onboards a file as a one-time batch load into a Delta table; no incremental/streaming ingestion of new files landing in a folder |
 | Delta Live Tables / Lakeflow declarative pipelines | ❌ | AtlasFlow workflows are imperative (you write the steps), not declarative |

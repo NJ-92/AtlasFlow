@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.9.1 (2026-12-17): CI fix
+
+### Fixed (found by the first GitHub Actions run)
+- Spark jobs, SQL queries, uploads and the Thrift server no longer download Delta Lake
+  and the PostgreSQL JDBC driver from Maven at run time. Those jars are now fetched once
+  at image build time, checked against Maven's SHA-1, and baked into the Spark jars
+  directory (`backend/fetch_jars.py`, `spark/fetch_jars.py`). Runtime resolution through
+  the shared Ivy cache failed on a fresh machine with `UNRESOLVED DEPENDENCIES`.
+- `/api/diagnostics` reports `delta_jars_present`; Maven reachability is now informational
+  (only MySQL ingestion needs it).
+- CI waits for both Spark workers before the smoke test and uses the Node 24 versions of
+  the GitHub actions.
+- Removed the pre-EE copies of the Business modules and the legacy `frontend/` folder
+  left over from the repository's initial commit.
+
 ## 0.9.0 (2026-12-03): "Make it sellable" (GTM Phase 0)
 
 First release verified by actually running the full stack end to end

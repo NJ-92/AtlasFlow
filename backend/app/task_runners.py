@@ -27,7 +27,9 @@ SPARK_MASTER_URL = os.getenv("SPARK_MASTER_URL", "spark://spark-master:7077")
 SPARK_JOB_MAX_CORES = os.getenv("ATLASFLOW_SPARK_JOB_MAX_CORES", "2")
 SPARK_EXECUTOR_MEMORY = os.getenv("ATLASFLOW_SPARK_EXECUTOR_MEMORY", "1g")
 NOTEBOOK_OUTPUT_DIR = os.getenv("NOTEBOOK_OUTPUT_DIR", "/data/notebook_runs")
-SPARK_DELTA_PACKAGES = os.getenv("SPARK_DELTA_PACKAGES", "io.delta:delta-spark_2.12:3.2.0")
+# Delta Lake and the Postgres JDBC driver are baked into the image's Spark jars directory
+# (see backend/fetch_jars.py). This optional env var adds more Maven packages to every job.
+SPARK_EXTRA_PACKAGES = os.getenv("SPARK_EXTRA_PACKAGES", "")
 OUTPUT_MARKER = "ATLASFLOW_OUTPUT_JSON:"
 
 _spark_task_lock = threading.Lock()
@@ -226,19 +228,17 @@ def run_shell(command: str, params: dict) -> tuple[bool, str, dict]:
 def run_spark_submit(command: str, params: dict) -> tuple[bool, str, dict]:
     """`command` is the path to a .py Spark job (mounted into the container /jobs volume).
     `params.args` (list) are passed through as CLI args to the job. Delta Lake support
-    is attached automatically so any job can read/write Delta tables without extra config.
+    is on the classpath (baked into the image) so any job can read/write Delta tables without extra config.
     `params.extra_packages` (list of Maven coordinates) lets a job pull in additional
     dependencies - e.g. a JDBC driver for the Data Ingestion wizard's database sources."""
     args = params.get("args", [])
-    packages = SPARK_DELTA_PACKAGES
-    extra = params.get("extra_packages")
-    if extra:
-        packages = packages + "," + ",".join(extra)
+    packages = [p for p in SPARK_EXTRA_PACKAGES.split(",") if p.strip()]
+    packages += [p for p in (params.get("extra_packages") or []) if p]
     cli = [
         "spark-submit",
         "--master", SPARK_MASTER_URL,
         "--deploy-mode", "client",
-        "--packages", packages,
+        *(["--packages", ",".join(packages)] if packages else []),
         "--conf", "spark.sql.extensions=io.delta.sql.DeltaSparkSessionExtension",
         "--conf", "spark.sql.catalog.spark_catalog=org.apache.spark.sql.delta.catalog.DeltaCatalog",
         # Cap each job's share of the shared standalone cluster. Without a cap, Spark

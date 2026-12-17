@@ -32,8 +32,8 @@ provided AtlasFlow's own code does not copy code from the copyleft components ab
 | Component | Version | License | Where it runs |
 |---|---|---|---|
 | Apache Spark (from `apache/spark` image) | 3.5.7 | Apache-2.0 (bundled jars: see Spark's `LICENSE-binary`) | spark-master/workers/thrift, notebook |
-| Delta Lake (`io.delta:delta-spark_2.12`) | 3.2.0 | Apache-2.0 | Spark jobs (Maven, cached) |
-| PostgreSQL JDBC driver | 42.7.3 | BSD-2-Clause | Spark jobs (Maven, cached) |
+| Delta Lake (`io.delta:delta-spark_2.12`) | 3.2.0 | Apache-2.0 | Baked into backend + Spark images |
+| PostgreSQL JDBC driver | 42.7.3 | BSD-2-Clause | Baked into backend + Spark images |
 | MySQL Connector/J | 8.3.0 | GPLv2 + Universal FOSS Exception | **Downloaded on demand only** |
 | Eclipse Temurin JRE (OpenJDK) | 17 | GPLv2 with Classpath Exception | backend, Spark images |
 | Python (`python:3.11-slim-bookworm`) | 3.11 | PSF-2.0; Debian base packages under their own licenses | backend, Spark images |

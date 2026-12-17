@@ -19,6 +19,11 @@ ENV SPARK_HOME=/opt/spark \
     PYSPARK_PYTHON=python3 \
     PATH="/opt/java/openjdk/bin:/opt/spark/bin:/opt/spark/sbin:${PATH}"
 RUN pip install --no-cache-dir pandas==2.2.2 pyarrow==16.1.0 numpy==1.26.4
+# Delta Lake + Postgres JDBC jars baked into $SPARK_HOME/jars (checksum-verified), so no
+# Spark app downloads from Maven at run time. See fetch_jars.py for why.
+ARG MAVEN_REPO_URL=https://repo1.maven.org/maven2
+COPY fetch_jars.py /tmp/fetch_jars.py
+RUN python3 /tmp/fetch_jars.py /opt/spark/jars && rm /tmp/fetch_jars.py
 COPY entrypoint.sh /usr/local/bin/atlasflow-spark
 RUN chmod +x /usr/local/bin/atlasflow-spark
 WORKDIR /opt/spark/work-dir

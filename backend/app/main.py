@@ -1281,8 +1281,10 @@ def add_run_comment(run_id: str, payload: schemas.CommentCreate, db: Session = D
 
 # --- data ingestion wizard: real JDBC (Postgres/MySQL) and REST API connectors ---
 
+# Maven packages a JDBC source needs at run time. Postgres is None because its driver is
+# baked into the image (backend/fetch_jars.py); MySQL's is GPL, so it is fetched on first use.
 JDBC_MAVEN_PACKAGES = {
-    "postgres": "org.postgresql:postgresql:42.7.3",
+    "postgres": None,
     "mysql": "com.mysql:mysql-connector-j:8.3.0",
 }
 
@@ -2626,7 +2628,16 @@ def diagnostics(current: models.User = Depends(security.require_role("editor")))
         results["maven_reachable"] = False
         results["maven_error"] = str(e)
 
-    results["ivy_cache_present"] = os.path.isdir(os.path.expanduser("~/.ivy2"))
+    # Only needed for MySQL ingestion (its driver is downloaded on first use), so a
+    # network without Maven access is reported but is not a failure.
+    results["maven_reachable"] = "yes" if results.pop("maven_reachable") else "no (only MySQL ingestion needs it)"
+    try:
+        import pyspark
+        jars = os.listdir(os.path.join(os.path.dirname(pyspark.__file__), "jars"))
+        results["delta_jars_present"] = any(j.startswith("delta-spark_") for j in jars)
+    except Exception as e:
+        results["delta_jars_present"] = False
+        results["delta_jars_error"] = str(e)
     return results
 
 
