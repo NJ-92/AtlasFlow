@@ -10,7 +10,7 @@ Everything needed to go from a fresh machine to a running AtlasFlow platform.
 |---|---|---|
 | CPU | 4 cores | 8+ cores |
 | RAM | 8 GB | 16 GB+ (Spark workers are memory-hungry) |
-| Disk | 10 GB free | 30 GB+ (notebook outputs, Spark shuffle files, MinIO data all accumulate) |
+| Disk | 10 GB free | 30 GB+ (notebook outputs, Spark shuffle files, Delta tables and Volumes all accumulate) |
 | OS | Linux, macOS, or Windows with WSL2 | Linux |
 
 AtlasFlow runs entirely in Docker containers, so the host itself only needs Docker — no
@@ -22,9 +22,9 @@ Python, Java, or Spark installed locally.
 
 | Tool | Why it's needed | Check you have it |
 |---|---|---|
-| **Docker Engine** 24+ | Runs every service (Postgres, MinIO, Spark, backend, frontend) | `docker --version` |
+| **Docker Engine** 24+ | Runs every service (Postgres, Spark, MLflow, backend, frontend) | `docker --version` |
 | **Docker Compose** v2 (bundled with Docker Desktop) | Wires all services together | `docker compose version` |
-| **A modern browser** | Web UI, Spark UI, Jupyter, MinIO console | — |
+| **A modern browser** | Web UI, Spark UI, Jupyter, MLflow UI | — |
 | `curl` and `jq` *(optional)* | Useful for scripting API calls (see INTEGRATION.md) | `curl --version`, `jq --version` |
 
 Install Docker:
@@ -49,14 +49,12 @@ AtlasFlow binds these ports on the host. Make sure nothing else is using them, o
 | 7077 | spark-master | Spark cluster port (internal, used by `spark-submit`) |
 | 8888 | notebook | Jupyter notebook server |
 | 5000 | mlflow | MLflow experiment tracking + model registry UI |
-| 9000 | minio | S3-compatible API |
-| 9001 | minio | MinIO web console |
 | 5432 | postgres | Metadata database (only needed if you want to connect a DB client directly) |
 | 10000 | spark-thrift | JDBC/ODBC endpoint for BI tools (Tableau, PowerBI, DBeaver) |
 
 ```bash
 # quick check for conflicts before starting (macOS/Linux)
-lsof -i :3000 -i :8000 -i :8080 -i :8888 -i :5000 -i :9000 -i :9001 -i :5432 -i :10000
+lsof -i :3000 -i :8000 -i :8080 -i :8888 -i :5000 -i :5432 -i :10000
 ```
 
 ---
@@ -71,7 +69,7 @@ cp .env.example .env    # optional for local testing, required before any shared
 docker compose up --build
 ```
 
-First run will take a few minutes — it's pulling/building the Postgres, MinIO, Spark
+First run will take a few minutes — it's pulling/building the Postgres, Spark
 (x3), Jupyter, backend, and frontend images. Subsequent starts are fast (`docker compose up`,
 no `--build` needed unless you change backend/frontend code).
 
@@ -83,7 +81,7 @@ no `--build` needed unless you change backend/frontend code).
 | 2 | Open `http://localhost:8000/api/health` | `{"status": "ok"}` |
 | 3 | Open `http://localhost:3000` | AtlasFlow UI loads, sidebar says "No workflows yet" |
 | 4 | Open `http://localhost:8080` | Spark master UI shows 2 workers registered |
-| 5 | Open `http://localhost:9001` | MinIO console login page (user `admin` / pass `admin12345`) |
+| 5 | Run `python3 scripts/e2e_smoke.py` | `N/N checks passed` (exercises every pillar, ~5 minutes) |
 | 6 | Open `http://localhost:8888` | Jupyter Lab loads (no password/token needed — dev config) |
 
 ### Run your first workflow
@@ -112,7 +110,7 @@ If all nine steps above work, the platform is fully operational.
 ## 5. Stopping / resetting
 
 ```bash
-docker compose down           # stop everything, keep data (Postgres, MinIO, Spark data)
+docker compose down           # stop everything, keep data (Postgres, Delta tables, Volumes, MLflow)
 docker compose down -v        # stop everything AND wipe all data volumes (clean slate)
 docker compose up --scale spark-worker-1=5   # scale Spark workers up/down on the fly
 ```

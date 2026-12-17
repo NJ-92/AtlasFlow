@@ -1,0 +1,33 @@
+AtlasFlow Commercial License (Business / Managed editions)
+==========================================================
+
+DRAFT TEMPLATE - have counsel review before first use.
+
+Copyright (c) 2026 [AtlasFlow legal entity name]. All rights reserved.
+
+The files in this directory (`backend/app/ee/`) and any other file that states it is
+covered by the "AtlasFlow Commercial License" (together, the "Commercial Software") are
+NOT licensed under the Apache License 2.0 that covers the rest of this repository.
+
+1. Evaluation and development. You may copy, modify and run the Commercial Software for
+   development, testing and evaluation for up to 30 days without a license key.
+
+2. Production use requires a subscription. Using any feature of the Commercial Software in
+   production requires a valid AtlasFlow license key for the number of users you run, under
+   a signed order form or online subscription agreement with [AtlasFlow legal entity]
+   ("Subscription Agreement"), which governs over this file where they conflict.
+
+3. Restrictions. You may not (a) remove, disable or circumvent the license-key check or
+   any feature gate; (b) sublicense, sell, or offer the Commercial Software as a hosted
+   service to third parties; or (c) copy Commercial Software into code distributed under
+   the Apache License 2.0 or any other license.
+
+4. Contributions. Modifications you make to the Commercial Software may be used only
+   under these same terms. [AtlasFlow legal entity] may use any feedback you provide.
+
+5. No warranty. Except as stated in a Subscription Agreement, the Commercial Software is
+   provided "AS IS", without warranty of any kind, and [AtlasFlow legal entity] is not
+   liable for any damages arising from its use, to the maximum extent permitted by law.
+
+6. Third-party components are licensed under their own terms; see
+   LICENSES/THIRD_PARTY_NOTICES.md.

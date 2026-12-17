@@ -21,6 +21,7 @@ class RunStatus(str, enum.Enum):
     FAILED = "failed"
     SKIPPED = "skipped"              # run_if evaluated falsy
     UPSTREAM_FAILED = "upstream_failed"
+    BUDGET_EXCEEDED = "budget_exceeded"  # stopped by a ClusterPolicy.max_cost_usd cap
 
 
 class TaskType(str, enum.Enum):
@@ -47,6 +48,29 @@ class User(Base):
     stripe_customer_id = Column(String, nullable=True)
     stripe_subscription_item_id = Column(String, nullable=True)  # the metered item usage is reported against
     billing_status = Column(String, default="none")  # "none" | "pending" | "active" | "canceled"
+
+
+class Metric(Base):
+    """A named, reusable business calculation - AtlasFlow's equivalent of Unity Catalog
+    Metrics. Define "revenue" once as a SQL aggregate expression, then reference it by
+    name (`{{metric:revenue}}`) from the SQL tab, dashboards, Genie, pipelines, or
+    alerts, and it always expands to the same expression - no two people quietly
+    computing "revenue" two different ways.
+
+    Honest scope: this centralizes and reuses the *expression text* (e.g.
+    `SUM(amount)`), substituted via the same `{{...}}` placeholder mechanism secrets use
+    - it does not enforce which base table the metric is queried against, and it is not
+    a semantic layer with its own query planner the way a full metrics engine would be.
+    Real governance and real reuse, without pretending this is more than it is."""
+    __tablename__ = "metrics"
+
+    id = Column(String, primary_key=True, default=gen_id)
+    name = Column(String, nullable=False, unique=True)
+    description = Column(Text, default="")
+    sql_expression = Column(Text, nullable=False)  # e.g. "SUM(amount)" or "COUNT(DISTINCT customer_id)"
+    base_table_name = Column(String, nullable=True)  # documentation only - the table this is meant to be used against
+    created_by = Column(String, ForeignKey("users.id"), nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
 
 
 class Secret(Base):
@@ -238,7 +262,15 @@ class ClusterPolicy(Base):
     against one shared Spark cluster rather than provisioning per-job VM clusters, this
     governs task-level limits (timeout, retries, allowed task types) instead of instance
     types/node counts - the same cost/security-governance intent, adapted to the
-    architecture."""
+    architecture.
+
+    `max_cost_usd` is an ENFORCED cap, not just an estimate shown after the fact - see
+    executor.py's between-layer budget check. This directly addresses a real,
+    documented competitive gap: Databricks offers cost estimation but no hard spend
+    limit on a job, which is one of Snowflake's own stated sales arguments against it.
+    Enforcement granularity is between DAG layers, not mid-task - a single very long
+    task can still overshoot before the next check point, which is an honest limitation
+    worth knowing rather than a claim of instant kill-switch precision."""
     __tablename__ = "cluster_policies"
 
     id = Column(String, primary_key=True, default=gen_id)
@@ -247,6 +279,7 @@ class ClusterPolicy(Base):
     max_timeout_seconds = Column(Integer, nullable=True)   # None = no limit
     max_retries = Column(Integer, nullable=True)
     allowed_task_types = Column(JSON, nullable=True)  # None = all types allowed; else a list like ["sql", "python"]
+    max_cost_usd = Column(String, nullable=True)  # None = no enforced cap; stored as string like other money fields
     created_by = Column(String, ForeignKey("users.id"), nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
 
@@ -349,13 +382,26 @@ class RunComment(Base):
 class IngestionSource(Base):
     """A saved external data source connection for the Data Ingestion wizard - a JDBC
     database (Postgres/MySQL) or a REST API. Connection secrets (passwords, tokens) are
-    encrypted at rest with the same Fernet key used for the Secrets store."""
+    encrypted at rest with the same Fernet key used for the Secrets store.
+
+    Incremental sync (sync_mode="incremental") answers a real, documented competitive
+    gap: reviewers consistently rate Databricks' own ingestion/streaming surface as
+    behind specialized tools. This isn't true CDC/streaming - it's watermark-column
+    polling for JDBC sources (pull only rows newer than the last seen value, append
+    rather than overwrite) and a templated {last_sync} timestamp for REST sources. Real
+    incremental value without needing a Spark Structured Streaming deployment."""
     __tablename__ = "ingestion_sources"
 
     id = Column(String, primary_key=True, default=gen_id)
     name = Column(String, nullable=False, unique=True)
     source_type = Column(String, nullable=False)  # "postgres" | "mysql" | "rest_api"
     config_encrypted = Column(Text, nullable=False)  # JSON blob: host/port/db/user/password, or url/headers/token
+    sync_mode = Column(String, default="full")  # "full" | "incremental"
+    watermark_column = Column(String, nullable=True)  # JDBC sources only - column to track (e.g. updated_at, id)
+    last_watermark_value = Column(String, nullable=True)  # highest value seen so far, or last sync's ISO timestamp for REST
+    query = Column(Text, nullable=True)  # the table name / subquery / nothing (REST), remembered so "Sync now" needs no re-entry
+    target_table_name = Column(String, nullable=True)  # catalog table this source writes to, set after the first successful ingest
+    last_synced_at = Column(DateTime, nullable=True)
     created_by = Column(String, ForeignKey("users.id"), nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
 
@@ -523,4 +569,13 @@ class PersonalAccessToken(Base):
     scopes = Column(JSON, default=list)  # list of scope names from app/scopes.SCOPE_CATALOG
     expires_at = Column(DateTime, nullable=True)
     last_used_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class LicenseKey(Base):
+    """Installed AtlasFlow Business license key (see app/ee/licensing.py). Latest row wins."""
+    __tablename__ = "license_keys"
+
+    id = Column(String, primary_key=True, default=gen_id)
+    key = Column(Text, nullable=False)
     created_at = Column(DateTime, default=datetime.utcnow)

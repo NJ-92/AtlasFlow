@@ -159,7 +159,7 @@ Handled outside the app, since it depends on your deployment:
   beyond localhost, put it behind network-level access control (VPN/firewall) - Spark's
   Thrift Server supports LDAP/Kerberos auth if you need per-user access control for BI
   tools; that's a Spark-level config change, not an AtlasFlow one.
-- **Firewalling internal services**: `postgres` (5432), `minio` (9000/9001), the Spark
+- **Firewalling internal services**: `postgres` (5432), the Spark
   ports (7077/8080), and the Thrift Server (10000) are exposed on the host for local
   development convenience. In a real deployment, keep them on the internal Docker network
   only (drop their `ports:` mappings in `docker-compose.yml`) and access them via a
@@ -185,11 +185,37 @@ isolation) that AtlasFlow does not provide today.
 - [ ] Change the default admin password (or set `ATLASFLOW_ADMIN_BOOTSTRAP_PASSWORD` before
       first boot)
 - [ ] Set `ATLASFLOW_CORS_ORIGINS` to your real frontend origin
-- [ ] Change `POSTGRES_PASSWORD`, `MINIO_ROOT_USER`, `MINIO_ROOT_PASSWORD`
+- [ ] Change `POSTGRES_PASSWORD` and set `JUPYTER_TOKEN`
 - [ ] Put TLS in front of both `frontend` and `backend`
 - [ ] If using SAML, validate it against your actual IdP in a test environment first
 - [ ] If using the autoscaler, confirm you're comfortable with the docker.sock access tradeoff (§2c) — otherwise leave `ATLASFLOW_AUTOSCALE_ENABLED=false` and comment out the socket mount
 - [ ] If using Stripe billing, confirm you're in test mode until verified, then switch to live keys deliberately
-- [ ] Stop publishing `postgres`/`minio`/`spark-master` ports to the host if not needed locally
+- [ ] Stop publishing `postgres`/`spark-master`/`backend` (8000) ports to the host if not needed locally
 - [ ] Set a real Jupyter token/password (disabled by default for local convenience)
 - [ ] Decide your policy on who gets `editor`/`admin` — see §6 above
+
+
+## User-submitted code (Python, shell, notebook tasks)
+
+Editors can run code. Since 2026-12-03 that code can no longer read the platform's own
+credentials:
+
+- It runs in a child process, never inside the API server (`backend/app/task_runners.py`).
+- Environment variables that look like credentials (`*SECRET*`, `*PASSWORD*`, `*TOKEN*`,
+  `*API_KEY*`, `DATABASE_URL`, …) are removed before the process starts.
+- When the backend runs as root (the default container), the process drops to the
+  `nobody` user (`ATLASFLOW_TASK_RUN_AS_USER`), so it also cannot read
+  `/proc/1/environ` of the API server or write root-owned files.
+
+Limits: this is process-level isolation inside the backend container, not a VM or
+gVisor sandbox. Tasks share the container's network and can read world-readable files.
+Only give the `editor` role to people you'd trust with shell access to that container.
+`spark_submit` and `sql` tasks run with credentials removed but are not demoted, because
+Spark needs the shared package cache.
+
+## Reverse proxy and rate limiting
+
+The backend trusts `X-Forwarded-For` from any proxy (`FORWARDED_ALLOW_IPS="*"`) so that
+login rate limiting is per client behind the bundled nginx. Do not publish port 8000 to
+untrusted networks; expose only the frontend (3000) or set `FORWARDED_ALLOW_IPS` to your
+proxy's address.

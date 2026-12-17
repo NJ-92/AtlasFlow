@@ -108,7 +108,23 @@ def execute_workflow_run(db: Session, workflow_run_id: str):
     skipped_keys = set()  # run_if evaluated falsy, or upstream was skipped
     blocking_keys = set()  # union of the above - anything that stops a downstream task running
 
+    max_cost_usd = None
+    if workflow.cluster_policy_id:
+        policy = db.query(models.ClusterPolicy).get(workflow.cluster_policy_id)
+        if policy and policy.max_cost_usd:
+            max_cost_usd = float(policy.max_cost_usd)
+
+    budget_exceeded = False
+
     for layer in layers:
+        if budget_exceeded:
+            for t in layer:
+                tr = task_runs_by_key[t.key]
+                tr.status = models.RunStatus.BUDGET_EXCEEDED
+                tr.logs = f"Not run: workflow's cost so far exceeded its cluster policy's ${max_cost_usd} cap"
+                blocking_keys.add(t.key)
+            db.commit()
+            continue
         # tasks in a layer have no dependency on each other -> evaluated/run concurrently
         runnable = [t for t in layer if not any(dep in blocking_keys for dep in (t.depends_on or []))]
         blocked = [t for t in layer if t not in runnable]
@@ -177,14 +193,36 @@ def execute_workflow_run(db: Session, workflow_run_id: str):
                     blocking_keys.add(t.key)
                 db.commit()
 
-    run.status = models.RunStatus.FAILED if failed_keys else models.RunStatus.SUCCESS
+        if max_cost_usd is not None:
+            cost_so_far = _estimate_cost_so_far(task_runs_by_key.values())
+            if cost_so_far >= max_cost_usd:
+                budget_exceeded = True
+
+    run.status = (
+        models.RunStatus.BUDGET_EXCEEDED if budget_exceeded else
+        models.RunStatus.FAILED if failed_keys else
+        models.RunStatus.SUCCESS
+    )
     run.finished_at = datetime.utcnow()
     db.commit()
 
-    if run.status == models.RunStatus.FAILED and workflow.on_failure_webhook:
+    if run.status in (models.RunStatus.FAILED, models.RunStatus.BUDGET_EXCEEDED) and workflow.on_failure_webhook:
         _notify_failure(workflow, run, failed_keys)
 
     _record_and_report_usage(db, workflow, run)
+
+
+def _estimate_cost_so_far(task_runs) -> float:
+    """Same $/worker-hour rate _record_and_report_usage uses at the end of a run, but
+    callable mid-run against whatever task runs have finished so far - this is what lets
+    the budget cap in ClusterPolicy.max_cost_usd actually stop a run in progress rather
+    than only ever reporting cost after the fact."""
+    import os as _os
+    total_seconds = 0
+    for tr in task_runs:
+        if tr.started_at and tr.finished_at:
+            total_seconds += (tr.finished_at - tr.started_at).total_seconds()
+    return round((total_seconds / 3600) * float(_os.getenv("ATLASFLOW_COST_PER_WORKER_HOUR", "0.40")), 4)
 
 
 def _record_and_report_usage(db: Session, workflow: models.Workflow, run: models.WorkflowRun):
@@ -193,13 +231,7 @@ def _record_and_report_usage(db: Session, workflow: models.Workflow, run: models
     Never raises - billing issues must never affect whether a workflow run is considered
     successful."""
     try:
-        cost = 0.0
-        total_seconds = 0
-        for tr in run.task_runs:
-            if tr.started_at and tr.finished_at:
-                total_seconds += (tr.finished_at - tr.started_at).total_seconds()
-        import os as _os
-        cost = round((total_seconds / 3600) * float(_os.getenv("ATLASFLOW_COST_PER_WORKER_HOUR", "0.40")), 4)
+        cost = _estimate_cost_so_far(run.task_runs)
 
         # attribute to the triggering user if manual, else the workflow's creator
         user = None

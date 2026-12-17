@@ -9,16 +9,15 @@ A full inventory of everything in the project, organized by category.
 | Service | What it is | Databricks equivalent | Port(s) |
 |---|---|---|---|
 | `postgres` | Metadata database — workflows, tasks, runs, users, audit log, usage records, table catalog | Control-plane metastore | 5432 |
-| `minio` | S3-compatible object storage | Cloud object storage (S3/ADLS/GCS) | 9000 (API), 9001 (console) |
 | `spark-master` | Apache Spark cluster master | Job cluster driver | 7077 (cluster), 8080 (web UI) |
 | `spark-worker-1` / `spark-worker-2` | Spark worker nodes (distributed compute) | Job cluster executors | — |
 | `spark-thrift` | Spark Thrift Server — standard JDBC/ODBC endpoint | SQL warehouse JDBC/ODBC | 10000 |
 | `notebook` | Jupyter Lab, pre-wired to the Spark cluster | Databricks Notebooks | 8888 |
-| `mlflow` | Real MLflow tracking server + model registry, artifacts in MinIO | MLflow (Databricks-managed) | 5000 |
+| `mlflow` | Real MLflow tracking server + model registry, artifacts on the `mlflow-data` volume, proxied by the server | MLflow (Databricks-managed) | 5000 |
 | `backend` | The custom orchestrator (FastAPI) — everything AtlasFlow-specific | Jobs/Workflows control plane | 8000 |
 | `frontend` | React web UI, served via nginx | Databricks Workspace UI | 3000 |
 
-**Docker volumes**: `pgdata`, `minio-data`, `lake-data`, `mlflow-data` (persist data across restarts; `docker compose down -v` wipes them).
+**Docker volumes**: `pgdata`, `lake-data` (Delta tables + Volumes), `mlflow-data`, `ivy-cache` (persist data across restarts; `docker compose down -v` wipes them).
 
 ---
 
@@ -44,7 +43,7 @@ A full inventory of everything in the project, organized by category.
 
 ---
 
-## 3. Frontend (`frontend/index.html`) — single-file React app
+## 3. Frontend (`frontend-new/`) — Vite + React app served by nginx
 
 | Tab / screen | What it covers |
 |---|---|
@@ -99,4 +98,4 @@ A full inventory of everything in the project, organized by category.
 
 ## 7. Key third-party technologies actually integrated (not reimplemented)
 
-Apache Spark · Delta Lake (`delta-spark`) · MLflow · MinIO · PostgreSQL · Spark Thrift Server · Stripe · python3-saml · Docker Engine API · FastAPI · React
+Apache Spark · Delta Lake (`delta-spark`) · MLflow · PostgreSQL · Spark Thrift Server · Stripe · python3-saml · Docker Engine API · FastAPI · React

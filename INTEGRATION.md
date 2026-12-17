@@ -58,7 +58,7 @@ The executor (`app/executor.py`):
 Depending on task type, execution reaches out to the Spark cluster (`spark_submit`),
 runs a notebook against the same cluster (`notebook`), or executes directly on the
 orchestrator host (`python`/`shell`). Spark jobs typically read/write the data lake
-(MinIO/S3) — see §6.
+(local volume or cloud object storage) — see §6.
 
 **Step 5 — Poll for status**
 Your system polls `GET /api/runs/{run_id}` until `status` is `success` or `failed`.
@@ -229,26 +229,22 @@ until resumed.
 
 ---
 
-## 6. Data lake integration (MinIO / S3)
+## 6. Data lake integration (local volume / cloud object storage)
 
-Spark jobs and notebooks are pre-wired to reach the Spark cluster; to read/write the
-lakehouse, point them at MinIO using the S3A connector:
+By default every Delta table lives on the shared `lake-data` Docker volume, mounted at
+`/data` in the backend, Spark and notebook containers (tables under `/data/tables/<name>`,
+Volumes under `/data/volumes/<volume>`). Any Spark job or notebook can read them directly:
 
 ```python
-spark = SparkSession.builder \
-    .config("spark.hadoop.fs.s3a.endpoint", "http://minio:9000") \
-    .config("spark.hadoop.fs.s3a.access.key", "admin") \
-    .config("spark.hadoop.fs.s3a.secret.key", "admin12345") \
-    .config("spark.hadoop.fs.s3a.path.style.access", "true") \
-    .getOrCreate()
-
-df = spark.read.parquet("s3a://your-bucket/path/")
+df = spark.read.format("delta").load("/data/tables/sales")
 ```
-Create buckets via the MinIO console (`localhost:9001`) or the `mc` CLI / `boto3` before
-first use. To integrate with a real cloud provider instead of self-hosted MinIO, swap the
-endpoint/credentials for your S3/GCS/ADLS equivalent — the Spark-side code is unchanged.
 
----
+To use cloud object storage instead, add the Hadoop connector for your provider (S3A for
+S3 or any S3-compatible store, ABFS for ADLS, GCS connector for GCS) with
+`--packages`/`params.extra_packages`, pass credentials through the Secrets store, and
+register the table's `s3a://` / `abfss://` / `gs://` path with `POST /api/tables/register`.
+Note: MinIO was removed from the bundled stack in December 2026 because it is AGPLv3 and
+its open-source repository is archived (see `LICENSES/THIRD_PARTY_NOTICES.md`).
 
 ## 7. Notifying external systems on completion
 

@@ -10,6 +10,27 @@ installation, and a first-run checklist. For wiring external systems into AtlasF
 see [`GAP_ANALYSIS.md`](./GAP_ANALYSIS.md). For everything below, see
 [`SECURITY.md`](./SECURITY.md).
 
+## Editions and licensing
+
+| Edition | License | What you get |
+|---|---|---|
+| **Community** | Apache-2.0 (`LICENSE`) | The full self-hosted stack and every pillar below |
+| **Business** | AtlasFlow Commercial License (`backend/app/ee/LICENSE`) + license key | SSO (OIDC/SAML), SCIM, Spark autoscaler, AI Gateway governance, scoped access tokens, email support |
+| **Managed** | Subscription | Business, hosted by us: one dedicated stack per customer (see `docs/HOSTING_MODEL.md`) |
+
+License keys are Ed25519-signed and verified offline (works air-gapped); install one under
+**Admin > License**. Without a key, Business endpoints return HTTP 402 and everything else
+keeps working. Third-party licenses are audited in `LICENSES/THIRD_PARTY_NOTICES.md`.
+
+## Testing
+
+```bash
+make up                          # build + start the stack
+make test                        # pytest: unit + API tests (no Spark needed)
+python3 scripts/e2e_smoke.py     # end-to-end: every pillar against the running stack
+```
+CI (`.github/workflows/ci.yml`) runs all three on every push and pull request.
+
 ## Security
 
 AtlasFlow now ships with:
@@ -21,6 +42,7 @@ AtlasFlow now ships with:
 - **Rate-limited login** — brute-force protection on `/api/auth/login`
 - **Restricted CORS** — explicit origin allowlist instead of `*`
 - **Bootstrap admin account** — auto-created on first boot; GETTING_STARTED.md walks through securing it
+- **Isolated user code** — Python, shell and notebook tasks run in a child process as an unprivileged user, with platform credentials (JWT secret, encryption key, database password, API keys) removed from their environment
 
 See [`SECURITY.md`](./SECURITY.md) for the full model, and `.env.example` for every
 credential/key you should override before deploying anywhere beyond your own machine.
@@ -70,20 +92,20 @@ Workflow-list operational niceties (mirroring Databricks' Jobs list):
 | Databricks concept | Here |
 |---|---|
 | Job clusters (distributed Spark) | Real **Apache Spark** cluster (1 master + N workers), via Docker |
-| Delta Lake / data lakehouse | **MinIO** + real **Delta Lake** (`delta-spark`, ACID transactions, time travel, MERGE) |
+| Delta Lake / data lakehouse | Real **Delta Lake** (`delta-spark`, ACID transactions, time travel, MERGE) on the shared `lake-data` volume |
 | Workflows / Jobs (DAGs, schedules, retries, task values, conditional tasks) | **Custom orchestrator** — `backend/`, the code below |
 | Notebooks | **Notebook server**, pre-wired to the Spark cluster |
 | SQL warehouses / ad-hoc SQL / dashboards | **Spark SQL** against Delta tables, via the `sql` task type, the SQL tab, and the Dashboards tab |
 | BI tool connectivity | Real **Spark Thrift Server** (JDBC/ODBC, port 10000) |
-| MLflow experiment tracking + model registry + serving | Real **MLflow** server, wired to MinIO for artifacts; the Models tab deploys registered models as live endpoints |
+| MLflow experiment tracking + model registry + serving | Real **MLflow** server, artifacts stored on the `mlflow-data` volume and served through the MLflow server; the Models tab deploys registered models as live endpoints |
 | Feature Store | Table tagging + `point_in_time_join.py`, browsable in the Feature Store tab |
 | Unity Catalog (partial) | Lightweight table catalog with **visibility/grants** and basic **lineage** |
 | SSO | Real **OIDC** (Okta, Azure AD, Google Workspace, etc.) |
 | Job/run history, metastore | **Postgres** |
-| Workspace UI | **React web app** — `frontend/index.html` |
+| Workspace UI | **React web app** (Vite) — `frontend-new/` |
 
 Nothing here is a toy stub: the Spark cluster is real Spark and will distribute work across
-workers, MinIO is real S3-compatible storage, and the orchestrator actually executes DAGs
+workers, Delta tables are real Delta Lake files, and the orchestrator actually executes DAGs
 with retries/backoff, parallel task execution, and failure propagation — not a mockup.
 
 ## Quickstart
@@ -98,7 +120,6 @@ Then open:
 - **Spark master UI**: http://localhost:8080 (watch jobs get distributed across workers)
 - **Notebooks**: http://localhost:8888
 - **MLflow**: http://localhost:5000 (experiment tracking + model registry)
-- **MinIO console**: http://localhost:9001 (user `admin` / pass `admin12345`)
 
 Click **"+ new"** in the sidebar, paste (or edit) the example in
 `example_workflows/daily_sales_etl.json`, and hit **Run now**. Watch the DAG animate as tasks
@@ -149,7 +170,7 @@ docker compose up --scale spark-worker-1=6   # add more Spark workers
 For real production scale beyond a single host:
 - Run the Spark workers on separate machines (or swap in **Kubernetes** as the Spark cluster
   manager — Spark supports this natively) instead of Docker Compose
-- Point Spark/notebooks at real **S3** (or keep MinIO, self-hosted) and write data as
+- Point Spark/notebooks at real **S3**/ADLS/GCS (via the S3A/ABFS connectors) and write data as
   **Delta Lake** or **Apache Iceberg** tables for ACID transactions, time travel, schema evolution
 - Move Postgres to a managed instance (RDS/Cloud SQL) once run-history volume grows
 - Run multiple orchestrator backend replicas behind a load balancer for HA (the executor is
@@ -172,8 +193,14 @@ drop-in replacement.
 
 ```
 backend/            FastAPI orchestrator (the workflow engine)
-frontend/            React UI, single file, no build step
+frontend-new/        React UI (Vite build, served by nginx)
+spark/               AtlasFlow Spark image (official Apache Spark 3.5.7 + Python 3.11)
+scripts/e2e_smoke.py End-to-end smoke test of every pillar against a running stack
+backend/tests/       pytest suite (unit + API)
+backend/app/ee/      Business-edition code (commercial license, license keys)
+docs/                Hosting model, legal templates
+LICENSES/            Third-party license audit
 spark_jobs/           Example PySpark job, mounted into Spark + backend containers
 example_workflows/    Sample DAG JSON you can paste into the UI
-docker-compose.yml    Wires: postgres, minio, spark-master, spark-worker x2, notebook, backend, frontend
+docker-compose.yml    Wires: postgres, spark-master, spark-worker x2, notebook, backend, frontend
 ```

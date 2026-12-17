@@ -13,6 +13,7 @@ parser = argparse.ArgumentParser()
 parser.add_argument("--input", required=True)
 parser.add_argument("--output", required=True)
 parser.add_argument("--format", default="csv", choices=["csv", "json", "parquet"])
+parser.add_argument("--append", action="store_true", help="Append to an existing Delta table instead of overwriting it - used for incremental REST ingestion sync runs")
 args = parser.parse_args()
 
 spark = SparkSession.builder.appName("onboard_table").getOrCreate()
@@ -25,12 +26,13 @@ elif args.format == "json":
 else:
     df = spark.read.parquet(args.input)
 
-df.write.format("delta").mode("overwrite").save(args.output)
+write_mode = "append" if args.append else "overwrite"
+df.write.format("delta").mode(write_mode).save(args.output)
 
 row_count = df.count()
 columns = [{"name": f.name, "type": f.dataType.simpleString()} for f in df.schema.fields]
 
-print(f"Onboarded {row_count} rows, {len(columns)} columns to {args.output}")
+print(f"Onboarded {row_count} rows, {len(columns)} columns to {args.output} (mode={write_mode})")
 print("ATLASFLOW_OUTPUT_JSON:" + json.dumps({"row_count": row_count, "columns": columns}))
 
 spark.stop()

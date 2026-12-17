@@ -7,7 +7,7 @@ import shutil
 import urllib.parse
 
 from fastapi import FastAPI, HTTPException, Depends, Request, UploadFile, File, Form
-from fastapi.responses import RedirectResponse
+from fastapi.responses import RedirectResponse, FileResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.util import get_remote_address
@@ -16,7 +16,8 @@ from croniter import croniter
 from datetime import datetime, timedelta
 from sqlalchemy.orm import Session
 
-from . import models, schemas, scheduler, security, scim
+from . import models, schemas, scheduler, security
+from .ee import scim, licensing
 from .database import engine, get_db, Base, SessionLocal
 from .executor import execute_workflow_run
 
@@ -28,6 +29,16 @@ app = FastAPI(title="AtlasFlow Orchestrator API")
 limiter = Limiter(key_func=get_remote_address)
 app.state.limiter = limiter
 app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
+
+
+def _storage_path_error(request, exc):  # also used for CatalogError: both are client errors
+    return JSONResponse({"detail": str(exc)}, status_code=400)
+
+
+from .storage import StoragePathError  # noqa: E402
+from .catalog import CatalogError  # noqa: E402
+app.add_exception_handler(StoragePathError, _storage_path_error)
+app.add_exception_handler(CatalogError, _storage_path_error)
 
 # --- CORS: restricted to an explicit allowlist, not "*" ---
 # Set ATLASFLOW_CORS_ORIGINS to a comma-separated list in production, e.g.
@@ -70,10 +81,17 @@ async def enforce_pat_scopes(request: Request, call_next):
 def on_startup():
     scheduler.start()
     _seed_default_admin()
-    from . import autoscaler
-    autoscaler.start_if_enabled()
+    from .ee import autoscaler
+    _db = SessionLocal()
+    try:
+        if licensing.has_feature(_db, "autoscaler"):
+            autoscaler.start_if_enabled()
+        elif autoscaler.ENABLED:
+            print("[AtlasFlow] ATLASFLOW_AUTOSCALE_ENABLED is set but the autoscaler is a Business feature; not starting it.")
+    finally:
+        _db.close()
     from . import storage
-    storage.ensure_bucket()
+    storage.ensure_root()
 
 
 def _seed_default_admin():
@@ -201,14 +219,16 @@ def login(request: Request, payload: schemas.LoginRequest, db: Session = Depends
 
 
 @app.get("/api/auth/sso/config")
-def sso_config():
-    from . import saml
-    return {"oidc_enabled": security_oidc_enabled(), "saml_enabled": saml.is_enabled()}
+def sso_config(db: Session = Depends(get_db)):
+    from .ee import saml
+    licensed = licensing.has_feature(db, "sso")
+    return {"oidc_enabled": licensed and security_oidc_enabled(), "saml_enabled": licensed and saml.is_enabled()}
 
 
 @app.get("/api/auth/sso/login")
-def sso_login():
-    from . import oidc
+def sso_login(db: Session = Depends(get_db)):
+    from .ee import oidc
+    licensing.require_feature(db, "sso")
     if not oidc.is_enabled():
         raise HTTPException(404, "SSO is not configured")
     return RedirectResponse(oidc.build_authorize_url())
@@ -216,7 +236,8 @@ def sso_login():
 
 @app.get("/api/auth/sso/callback")
 def sso_callback(code: str, state: str, db: Session = Depends(get_db)):
-    from . import oidc
+    from .ee import oidc
+    licensing.require_feature(db, "sso")
     frontend_url = os.getenv("ATLASFLOW_FRONTEND_URL", "http://localhost:3000")
     try:
         claims = oidc.exchange_code(code, state)
@@ -238,7 +259,7 @@ def sso_callback(code: str, state: str, db: Session = Depends(get_db)):
 
 
 def security_oidc_enabled() -> bool:
-    from . import oidc
+    from .ee import oidc
     return oidc.is_enabled()
 
 
@@ -246,7 +267,7 @@ def security_oidc_enabled() -> bool:
 
 @app.get("/api/auth/saml/metadata")
 def saml_metadata():
-    from . import saml
+    from .ee import saml
     from fastapi.responses import Response
     if not saml.is_enabled():
         raise HTTPException(404, "SAML is not configured")
@@ -257,8 +278,9 @@ def saml_metadata():
 
 
 @app.get("/api/auth/saml/login")
-async def saml_login(request: Request):
-    from . import saml
+async def saml_login(request: Request, db: Session = Depends(get_db)):
+    from .ee import saml
+    licensing.require_feature(db, "sso")
     if not saml.is_enabled():
         raise HTTPException(404, "SAML is not configured")
     auth = await saml.build_auth(request)
@@ -267,7 +289,8 @@ async def saml_login(request: Request):
 
 @app.post("/api/auth/saml/acs")
 async def saml_acs(request: Request, db: Session = Depends(get_db)):
-    from . import saml
+    from .ee import saml
+    licensing.require_feature(db, "sso")
     frontend_url = os.getenv("ATLASFLOW_FRONTEND_URL", "http://localhost:3000")
     try:
         auth = await saml.build_auth(request)
@@ -327,11 +350,43 @@ def list_workflows(db: Session = Depends(get_db), current: models.User = Depends
     return [_serialize_workflow(w, db) for w in db.query(models.Workflow).all()]
 
 
+def _validate_workflow_definition(payload: schemas.WorkflowCreate):
+    """Rejects definitions the executor can't run: duplicate keys, unknown task types,
+    dependencies on missing tasks, cycles (which would otherwise leave a run pending
+    forever) and invalid cron expressions."""
+    from croniter import croniter
+    from .task_runners import RUNNERS
+    if not payload.tasks:
+        raise HTTPException(400, "A workflow needs at least one task")
+    keys = [t.key for t in payload.tasks]
+    if len(keys) != len(set(keys)):
+        raise HTTPException(400, "Task keys must be unique within a workflow")
+    deps = {}
+    for t in payload.tasks:
+        if t.type not in RUNNERS:
+            raise HTTPException(400, f"Task '{t.key}' has unknown type '{t.type}' (use one of {sorted(RUNNERS)})")
+        missing = [d for d in t.depends_on if d not in keys]
+        if missing:
+            raise HTTPException(400, f"Task '{t.key}' depends on unknown task(s): {missing}")
+        deps[t.key] = set(t.depends_on)
+    done, remaining = set(), dict(deps)
+    while remaining:
+        ready = [k for k, d in remaining.items() if d <= done]
+        if not ready:
+            raise HTTPException(400, f"Workflow has a dependency cycle among: {sorted(remaining)}")
+        for k in ready:
+            done.add(k)
+            remaining.pop(k)
+    if payload.schedule_cron and not croniter.is_valid(payload.schedule_cron):
+        raise HTTPException(400, f"Invalid cron expression '{payload.schedule_cron}'")
+
+
 @app.post("/api/workflows")
 def create_workflow(payload: schemas.WorkflowCreate, request: Request, db: Session = Depends(get_db),
                      current: models.User = Depends(security.require_role("editor"))):
     if db.query(models.Workflow).filter_by(name=payload.name).first():
         raise HTTPException(400, f"Workflow '{payload.name}' already exists")
+    _validate_workflow_definition(payload)
 
     policy = None
     if payload.cluster_policy_name:
@@ -377,6 +432,9 @@ def delete_workflow(workflow_id: str, request: Request, db: Session = Depends(ge
     if not wf:
         raise HTTPException(404, "Workflow not found")
     name = wf.name
+    # Usage records reference the workflow's runs; they are cost estimates for this
+    # workflow only, so they go with it (the audit log keeps the deletion itself).
+    db.query(models.UsageRecord).filter_by(workflow_id=wf.id).delete(synchronize_session=False)
     db.delete(wf)
     db.commit()
     scheduler.sync_jobs()
@@ -511,8 +569,10 @@ def delete_secret(secret_id: str, request: Request, db: Session = Depends(get_db
 # Also covers table-level governance (visibility + grants - "who can read this table"),
 # lineage (source_tables - "what was this derived from"), and feature-store tagging.
 
-UPLOAD_DIR = "/data/uploads"
-TABLES_DIR = "/data/tables"
+DATA_DIR = os.getenv("ATLASFLOW_DATA_DIR", "/data")
+UPLOAD_DIR = os.path.join(DATA_DIR, "uploads")
+TABLES_DIR = os.path.join(DATA_DIR, "tables")
+JOBS_DIR = os.getenv("ATLASFLOW_JOBS_DIR", "/jobs")
 
 
 def _can_read_table(table: models.Table, user: models.User, db: Session) -> bool:
@@ -541,6 +601,7 @@ async def upload_table(
     description: str = Form(""),
     file_format: str = Form("csv"),
     visibility: str = Form("public"),
+    operation_id: str = Form(""),
     is_feature_table: bool = Form(False),
     entity_key: str = Form(""),
     timestamp_key: str = Form(""),
@@ -564,7 +625,7 @@ async def upload_table(
     from .task_runners import run_spark_submit
     success, logs, output = run_spark_submit("/jobs/onboard_table.py", {
         "args": ["--input", upload_path, "--output", output_path, "--format", file_format],
-        "_timeout": 1800,
+        "_timeout": 1800, "_operation_id": operation_id or None,
     })
     try:
         os.remove(upload_path)
@@ -611,6 +672,11 @@ def delete_table(table_id: str, request: Request, db: Session = Depends(get_db),
     if not t:
         raise HTTPException(404, "Table not found")
     name = t.name
+    shared_in = db.query(models.ShareTable).filter_by(table_id=t.id).all()
+    if shared_in:
+        share_names = sorted({(db.query(models.Share).get(st.share_id) or st).name for st in shared_in})
+        raise HTTPException(409, f"Table '{name}' is shared via {', '.join(share_names)}; remove it from those shares first")
+    db.query(models.TableGrant).filter_by(table_id=t.id).delete(synchronize_session=False)
     db.delete(t)
     db.commit()
     _audit(db, current, "table.delete", resource=name, request=request)
@@ -707,6 +773,40 @@ def remove_column_mask(table_id: str, payload: schemas.ColumnMaskRemove, db: Ses
     return {"masked_columns": t.masked_columns}
 
 
+# --- metrics: named, reusable business calculations, expanded via {{metric:name}} ---
+
+@app.get("/api/metrics", response_model=list[schemas.MetricOut])
+def list_metrics(db: Session = Depends(get_db), current: models.User = Depends(security.require_role("viewer"))):
+    rows = db.query(models.Metric).order_by(models.Metric.name).all()
+    return [{"id": m.id, "name": m.name, "description": m.description, "sql_expression": m.sql_expression,
+             "base_table_name": m.base_table_name, "created_at": m.created_at.isoformat()} for m in rows]
+
+
+@app.post("/api/metrics", response_model=schemas.MetricOut)
+def create_metric(payload: schemas.MetricCreate, request: Request, db: Session = Depends(get_db),
+                   current: models.User = Depends(security.require_role("admin"))):
+    if not re.match(r"^[a-zA-Z_][a-zA-Z0-9_]*$", payload.name):
+        raise HTTPException(400, "Metric name must start with a letter/underscore and contain only letters, numbers, underscores - it's used as {{metric:name}}")
+    if db.query(models.Metric).filter_by(name=payload.name).first():
+        raise HTTPException(400, f"Metric '{payload.name}' already exists")
+    m = models.Metric(name=payload.name, description=payload.description, sql_expression=payload.sql_expression,
+                       base_table_name=payload.base_table_name, created_by=current.id)
+    db.add(m)
+    db.commit()
+    _audit(db, current, "metric.create", resource=payload.name, details={"sql_expression": payload.sql_expression}, request=request)
+    return {"id": m.id, "name": m.name, "description": m.description, "sql_expression": m.sql_expression,
+            "base_table_name": m.base_table_name, "created_at": m.created_at.isoformat()}
+
+
+@app.delete("/api/metrics/{metric_id}")
+def delete_metric(metric_id: str, db: Session = Depends(get_db), current: models.User = Depends(security.require_role("admin"))):
+    m = db.query(models.Metric).get(metric_id)
+    if m:
+        db.delete(m)
+        db.commit()
+    return {"ok": True}
+
+
 @app.post("/api/tables/{table_id}/grants")
 def grant_table_access(table_id: str, payload: schemas.GrantCreate, request: Request, db: Session = Depends(get_db),
                         current: models.User = Depends(security.require_role("editor"))):
@@ -743,7 +843,7 @@ def revoke_table_grant(grant_id: str, db: Session = Depends(get_db), current: mo
 
 
 # --- volumes: browsable storage for arbitrary files (not just tabular data) ---
-# AtlasFlow's equivalent of Unity Catalog Volumes. Backed by MinIO (app/storage.py).
+# AtlasFlow's equivalent of Unity Catalog Volumes. Backed by the local lake-data volume (app/storage.py).
 
 def _can_read_volume(volume: models.Volume, user: models.User, db: Session) -> bool:
     if volume.visibility != "restricted" or user.role == "admin" or volume.created_by == user.id:
@@ -879,7 +979,11 @@ def volume_download(volume_id: str, path: str, db: Session = Depends(get_db),
                      current: models.User = Depends(security.require_role("viewer"))):
     from . import storage
     v = _get_accessible_volume(volume_id, current, db)
-    return {"url": storage.download_url(v.name, path)}
+    try:
+        real = storage.file_path(v.name, path)
+    except FileNotFoundError:
+        raise HTTPException(404, "File not found")
+    return FileResponse(str(real), filename=real.name, media_type="application/octet-stream")
 
 
 @app.delete("/api/volumes/{volume_id}/object")
@@ -937,14 +1041,14 @@ def refresh_dashboard(dashboard_id: str, db: Session = Depends(get_db), current:
     """Re-runs every tile's query and returns fresh results - dashboards store the SQL,
     not stale results, so this is always live data."""
     from .task_runners import run_sql
-    from .catalog import resolve_table_names, referenced_table_names
+    from .catalog import resolve_table_names, referenced_table_names, resolve_metrics
     tiles = db.query(models.DashboardTile).filter_by(dashboard_id=dashboard_id).order_by(models.DashboardTile.position).all()
     results = []
     for tile in tiles:
         try:
             for name in referenced_table_names(tile.sql, db):
                 _require_table_access(name, current, db)
-            resolved = resolve_table_names(tile.sql, db, current.role)
+            resolved = resolve_table_names(resolve_metrics(tile.sql, db), db, current.role)
             success, logs, output = run_sql(resolved, {"limit": 200, "_timeout": 300})
             results.append({
                 "tile_id": tile.id, "title": tile.title, "chart_type": tile.chart_type,
@@ -1057,7 +1161,7 @@ def genie_ask(payload: schemas.GenieAskRequest, request: Request, db: Session = 
               current: models.User = Depends(security.require_role("editor"))):
     from . import genie
     from .task_runners import run_sql
-    from .catalog import resolve_table_names, referenced_table_names
+    from .catalog import resolve_table_names, referenced_table_names, resolve_metrics
 
     if not genie.is_enabled():
         raise HTTPException(404, "Genie is not configured - set ATLASFLOW_ANTHROPIC_API_KEY")
@@ -1073,7 +1177,7 @@ def genie_ask(payload: schemas.GenieAskRequest, request: Request, db: Session = 
 
         for name in referenced_table_names(sql, db):
             _require_table_access(name, current, db)
-        resolved_sql = resolve_table_names(sql, db, current.role)
+        resolved_sql = resolve_table_names(resolve_metrics(sql, db), db, current.role)
         success, logs, output = run_sql(resolved_sql, {"limit": 200, "_timeout": 300})
 
         if not success:
@@ -1190,7 +1294,13 @@ def _decrypt_source_config(source: models.IngestionSource) -> dict:
 @app.get("/api/ingestion/sources", response_model=list[schemas.IngestionSourceOut])
 def list_ingestion_sources(db: Session = Depends(get_db), current: models.User = Depends(security.require_role("viewer"))):
     sources = db.query(models.IngestionSource).order_by(models.IngestionSource.created_at.desc()).all()
-    return [{"id": s.id, "name": s.name, "source_type": s.source_type, "created_at": s.created_at.isoformat()} for s in sources]
+    return [{
+        "id": s.id, "name": s.name, "source_type": s.source_type, "sync_mode": s.sync_mode,
+        "watermark_column": s.watermark_column, "last_watermark_value": s.last_watermark_value,
+        "target_table_name": s.target_table_name,
+        "last_synced_at": s.last_synced_at.isoformat() if s.last_synced_at else None,
+        "created_at": s.created_at.isoformat(),
+    } for s in sources]
 
 
 @app.post("/api/ingestion/sources", response_model=schemas.IngestionSourceOut)
@@ -1265,9 +1375,27 @@ def preview_ingestion_source(source_id: str, payload: schemas.IngestionPreviewRe
     return output
 
 
+def _fetch_rest_records(config: dict, url_override: str = None) -> list:
+    headers = dict(config.get("headers") or {})
+    if config.get("auth_token"):
+        headers["Authorization"] = f"Bearer {config['auth_token']}"
+    import urllib.request as urlreq
+    req = urlreq.Request(url_override or config["url"], headers=headers, method=config.get("method", "GET"))
+    with urlreq.urlopen(req, timeout=60) as resp:
+        data = json.loads(resp.read().decode())
+    records = data
+    for part in (config.get("response_path") or "").split("."):
+        if part:
+            records = records[part]
+    return records
+
+
 @app.post("/api/ingestion/sources/{source_id}/ingest", response_model=schemas.TableOut)
 def run_ingestion(source_id: str, payload: schemas.IngestionRunRequest, request: Request,
                    db: Session = Depends(get_db), current: models.User = Depends(security.require_role("editor"))):
+    """The first ingest for a source. Remembers the query/table so later incremental
+    syncs (see /sync below) need no re-entry, and - for sync_mode="incremental" - records
+    the starting watermark so the next run knows where to resume."""
     from .task_runners import run_spark_submit
     s = db.query(models.IngestionSource).get(source_id)
     if not s:
@@ -1276,27 +1404,19 @@ def run_ingestion(source_id: str, payload: schemas.IngestionRunRequest, request:
         raise HTTPException(400, "Table name must start with a letter/underscore and contain only letters, numbers, underscores")
     if db.query(models.Table).filter_by(name=payload.table_name).first():
         raise HTTPException(400, f"Table '{payload.table_name}' already exists")
+    if payload.sync_mode == "incremental" and s.source_type != "rest_api" and not payload.watermark_column:
+        raise HTTPException(400, "watermark_column is required for incremental sync on a database source")
     config = _decrypt_source_config(s)
-    output_path = f"/data/tables/{payload.table_name}"
+    output_path = os.path.join(TABLES_DIR, payload.table_name)
+    new_watermark = None
 
     if s.source_type == "rest_api":
         try:
-            headers = dict(config.get("headers") or {})
-            if config.get("auth_token"):
-                headers["Authorization"] = f"Bearer {config['auth_token']}"
-            import urllib.request as urlreq
-            req = urlreq.Request(config["url"], headers=headers, method=config.get("method", "GET"))
-            with urlreq.urlopen(req, timeout=60) as resp:
-                data = json.loads(resp.read().decode())
-            records = data
-            for part in (config.get("response_path") or "").split("."):
-                if part:
-                    records = records[part]
+            records = _fetch_rest_records(config)
         except Exception as e:
             raise HTTPException(400, f"Fetch failed: {e}")
-
-        os.makedirs("/data/uploads", exist_ok=True)
-        jsonl_path = f"/data/uploads/{uuid.uuid4()}.jsonl"
+        os.makedirs(UPLOAD_DIR, exist_ok=True)
+        jsonl_path = os.path.join(UPLOAD_DIR, f"{uuid.uuid4()}.jsonl")
         with open(jsonl_path, "w") as f:
             for r in records:
                 f.write(json.dumps(r) + "\n")
@@ -1307,16 +1427,20 @@ def run_ingestion(source_id: str, payload: schemas.IngestionRunRequest, request:
             os.remove(jsonl_path)
         except OSError:
             pass
+        if payload.sync_mode == "incremental":
+            new_watermark = datetime.utcnow().isoformat()
     else:
         if not payload.query:
             raise HTTPException(400, "query (table name or subquery) is required for database sources")
+        args = ["--driver", s.source_type, "--host", config["host"], "--port", config["port"],
+                "--database", config["database"], "--user", config["username"], "--password", config["password"],
+                "--query", payload.query, "--output", output_path]
+        if payload.sync_mode == "incremental":
+            args += ["--watermark-column", payload.watermark_column]
         success, logs, output = run_spark_submit("/jobs/ingest_jdbc.py", {
-            "args": ["--driver", s.source_type, "--host", config["host"], "--port", config["port"],
-                     "--database", config["database"], "--user", config["username"], "--password", config["password"],
-                     "--query", payload.query, "--output", output_path],
-            "extra_packages": [JDBC_MAVEN_PACKAGES[s.source_type]],
-            "_timeout": 1800,
+            "args": args, "extra_packages": [JDBC_MAVEN_PACKAGES[s.source_type]], "_timeout": 1800,
         })
+        new_watermark = output.get("new_watermark")
 
     if not success:
         raise HTTPException(400, f"Ingestion failed - see logs: {logs[-2000:]}")
@@ -1327,8 +1451,89 @@ def run_ingestion(source_id: str, payload: schemas.IngestionRunRequest, request:
         created_by=current.id, visibility=payload.visibility, origin="ingestion",
     )
     db.add(table)
+
+    s.sync_mode = payload.sync_mode
+    s.watermark_column = payload.watermark_column
+    s.last_watermark_value = new_watermark
+    s.query = payload.query
+    s.target_table_name = payload.table_name
+    s.last_synced_at = datetime.utcnow()
+
     db.commit()
-    _audit(db, current, "ingestion.run", resource=payload.table_name, details={"source": s.name}, request=request)
+    _audit(db, current, "ingestion.run", resource=payload.table_name, details={"source": s.name, "sync_mode": payload.sync_mode}, request=request)
+    return table
+
+
+@app.post("/api/ingestion/sources/{source_id}/sync", response_model=schemas.TableOut)
+def sync_ingestion_source(source_id: str, request: Request, db: Session = Depends(get_db),
+                           current: models.User = Depends(security.require_role("editor"))):
+    """Re-runs a source using its remembered query/table - one click, no re-entry. For
+    sync_mode="incremental" this pulls only what's new since the last run (watermark
+    predicate for JDBC, append mode for REST) instead of a full re-ingest."""
+    from .task_runners import run_spark_submit
+    s = db.query(models.IngestionSource).get(source_id)
+    if not s:
+        raise HTTPException(404, "Source not found")
+    if not s.target_table_name:
+        raise HTTPException(400, "This source hasn't been ingested yet - use the ingestion wizard first")
+    table = db.query(models.Table).filter_by(name=s.target_table_name).first()
+    if not table:
+        raise HTTPException(404, f"Catalog table '{s.target_table_name}' no longer exists")
+
+    config = _decrypt_source_config(s)
+    is_incremental = s.sync_mode == "incremental"
+    new_watermark = None
+
+    if s.source_type == "rest_api":
+        url = config["url"]
+        if is_incremental and "{last_sync}" in url and s.last_watermark_value:
+            url = url.replace("{last_sync}", s.last_watermark_value)
+        try:
+            records = _fetch_rest_records(config, url_override=url)
+        except Exception as e:
+            raise HTTPException(400, f"Fetch failed: {e}")
+        os.makedirs(UPLOAD_DIR, exist_ok=True)
+        jsonl_path = os.path.join(UPLOAD_DIR, f"{uuid.uuid4()}.jsonl")
+        with open(jsonl_path, "w") as f:
+            for r in records:
+                f.write(json.dumps(r) + "\n")
+        args = ["--input", jsonl_path, "--output", table.path, "--format", "json"]
+        if is_incremental:
+            args.append("--append")
+        success, logs, output = run_spark_submit("/jobs/onboard_table.py", {"args": args, "_timeout": 1800})
+        try:
+            os.remove(jsonl_path)
+        except OSError:
+            pass
+        if is_incremental:
+            new_watermark = datetime.utcnow().isoformat()
+    else:
+        query = s.query
+        if is_incremental and s.last_watermark_value:
+            query = f"(SELECT * FROM {s.query} WHERE {s.watermark_column} > '{s.last_watermark_value}') t"
+        args = ["--driver", s.source_type, "--host", config["host"], "--port", config["port"],
+                "--database", config["database"], "--user", config["username"], "--password", config["password"],
+                "--query", query, "--output", table.path]
+        if is_incremental:
+            args += ["--append", "--watermark-column", s.watermark_column]
+        success, logs, output = run_spark_submit("/jobs/ingest_jdbc.py", {
+            "args": args, "extra_packages": [JDBC_MAVEN_PACKAGES[s.source_type]], "_timeout": 1800,
+        })
+        new_watermark = output.get("new_watermark")
+
+    if not success:
+        raise HTTPException(400, f"Sync failed - see logs: {logs[-2000:]}")
+
+    if is_incremental:
+        table.row_count = (table.row_count or 0) + output.get("row_count", 0)
+        if new_watermark:
+            s.last_watermark_value = new_watermark
+    else:
+        table.row_count = output.get("row_count")
+        table.columns = output.get("columns", table.columns)
+    s.last_synced_at = datetime.utcnow()
+    db.commit()
+    _audit(db, current, "ingestion.sync", resource=s.target_table_name, details={"source": s.name, "incremental": is_incremental}, request=request)
     return table
 
 
@@ -1432,7 +1637,7 @@ def sync_lakebase_table(table_id: str, request: Request, db: Session = Depends(g
         raise HTTPException(404, "Table not found")
 
     delta_table_name = t.synced_table_name or f"lakebase_{t.name}"
-    output_path = f"/data/tables/{delta_table_name}"
+    output_path = os.path.join(TABLES_DIR, delta_table_name)
     pg_host = "postgres"  # the Postgres service name in docker-compose
     success, logs, output = run_spark_submit("/jobs/ingest_jdbc.py", {
         "args": ["--driver", "postgres", "--host", pg_host, "--port", "5432",
@@ -1686,7 +1891,8 @@ def list_cluster_policies(db: Session = Depends(get_db), current: models.User = 
     return [{
         "id": p.id, "name": p.name, "description": p.description,
         "max_timeout_seconds": p.max_timeout_seconds, "max_retries": p.max_retries,
-        "allowed_task_types": p.allowed_task_types, "created_at": p.created_at.isoformat(),
+        "allowed_task_types": p.allowed_task_types, "max_cost_usd": p.max_cost_usd,
+        "created_at": p.created_at.isoformat(),
     } for p in rows]
 
 
@@ -1697,13 +1903,15 @@ def create_cluster_policy(payload: schemas.ClusterPolicyCreate, request: Request
         raise HTTPException(400, f"Policy '{payload.name}' already exists")
     p = models.ClusterPolicy(
         name=payload.name, description=payload.description, max_timeout_seconds=payload.max_timeout_seconds,
-        max_retries=payload.max_retries, allowed_task_types=payload.allowed_task_types, created_by=current.id,
+        max_retries=payload.max_retries, allowed_task_types=payload.allowed_task_types,
+        max_cost_usd=payload.max_cost_usd, created_by=current.id,
     )
     db.add(p)
     db.commit()
     _audit(db, current, "cluster_policy.create", resource=payload.name, request=request)
     return {"id": p.id, "name": p.name, "description": p.description, "max_timeout_seconds": p.max_timeout_seconds,
-            "max_retries": p.max_retries, "allowed_task_types": p.allowed_task_types, "created_at": p.created_at.isoformat()}
+            "max_retries": p.max_retries, "allowed_task_types": p.allowed_task_types,
+            "max_cost_usd": p.max_cost_usd, "created_at": p.created_at.isoformat()}
 
 
 @app.delete("/api/cluster-policies/{policy_id}")
@@ -1790,7 +1998,7 @@ def pause_pipeline(pipeline_id: str, db: Session = Depends(get_db), current: mod
 
 def run_pipeline_now(db: Session, pipeline: models.Pipeline):
     from . import pipelines as pl
-    from .catalog import resolve_table_names
+    from .catalog import resolve_table_names, referenced_table_names, resolve_metrics
     from .task_runners import run_spark_submit
     import tempfile as tempfile_mod
 
@@ -1805,9 +2013,16 @@ def run_pipeline_now(db: Session, pipeline: models.Pipeline):
 
     any_failed = False
     for t in ordered:
-        resolved_sql = resolve_table_names(t.sql, db)
-        output_path = f"/data/tables/{t.table_name}"
-        with tempfile_mod.NamedTemporaryFile(mode="w", suffix=".sql", delete=False, dir="/jobs") as f:
+        # Auto-inferred lineage: scan the declared table's own SQL for other catalog
+        # table names (including sibling pipeline tables already materialized earlier
+        # in this same topological order) - real derivation, not a user having to
+        # remember to fill in a lineage field by hand. Computed before resolution since
+        # resolve_table_names rewrites names into delta.`path` references.
+        inferred_sources = referenced_table_names(t.sql, db)
+
+        resolved_sql = resolve_table_names(resolve_metrics(t.sql, db), db)
+        output_path = os.path.join(TABLES_DIR, t.table_name)
+        with tempfile_mod.NamedTemporaryFile(mode="w", suffix=".sql", delete=False, dir=JOBS_DIR) as f:
             f.write(resolved_sql)
             sql_path = f.name
         success, logs, output = run_spark_submit("/jobs/materialize_table.py", {
@@ -1826,11 +2041,12 @@ def run_pipeline_now(db: Session, pipeline: models.Pipeline):
             if existing:
                 existing.row_count = output.get("row_count")
                 existing.columns = output.get("columns", [])
+                existing.source_tables = inferred_sources
             else:
                 db.add(models.Table(
                     name=t.table_name, path=output_path, description=f"Declared in pipeline '{pipeline.name}'",
                     row_count=output.get("row_count"), columns=output.get("columns", []),
-                    created_by=pipeline.created_by, origin="pipeline",
+                    created_by=pipeline.created_by, origin="pipeline", source_tables=inferred_sources,
                 ))
         else:
             t.last_status = "error"
@@ -1869,6 +2085,7 @@ def list_ai_routes(db: Session = Depends(get_db), current: models.User = Depends
 @app.post("/api/ai-gateway/routes", response_model=schemas.AIGatewayRouteOut)
 def create_ai_route(payload: schemas.AIGatewayRouteCreate, request: Request, db: Session = Depends(get_db),
                      current: models.User = Depends(security.require_role("admin"))):
+    licensing.require_feature(db, "ai_gateway")
     if payload.provider not in ("anthropic", "openai"):
         raise HTTPException(400, "provider must be 'anthropic' or 'openai'")
     if db.query(models.AIGatewayRoute).filter_by(name=payload.name).first():
@@ -1910,8 +2127,9 @@ def delete_ai_route(route_id: str, db: Session = Depends(get_db), current: model
 @app.post("/api/ai-gateway/chat", response_model=schemas.AIGatewayChatResponse)
 def ai_gateway_chat(payload: schemas.AIGatewayChatRequest, request: Request, db: Session = Depends(get_db),
                      current: models.User = Depends(security.require_role("editor"))):
-    from . import ai_gateway
+    from .ee import ai_gateway
     import time as time_mod
+    licensing.require_feature(db, "ai_gateway")
 
     route = db.query(models.AIGatewayRoute).filter_by(name=payload.route_name).first()
     if not route:
@@ -2073,6 +2291,8 @@ def create_pat(payload: schemas.PATCreate, request: Request, db: Session = Depen
     for s in payload.scopes:
         if s not in scopes.SCOPE_CATALOG:
             raise HTTPException(400, f"Unknown scope '{s}' - see GET /api/auth/scopes")
+    if set(payload.scopes) != {"all"}:
+        licensing.require_feature(db, "pat_scopes")
     plaintext = security.generate_pat()
     expires_at = datetime.utcnow() + timedelta(days=payload.expires_in_days) if payload.expires_in_days else None
     t = models.PersonalAccessToken(
@@ -2205,7 +2425,7 @@ def cluster_status(current: models.User = Depends(security.require_role("viewer"
 
 @app.get("/api/cluster/autoscaler/status")
 def autoscaler_status(current: models.User = Depends(security.require_role("viewer"))):
-    from . import autoscaler
+    from .ee import autoscaler
     return autoscaler.status()
 
 
@@ -2303,12 +2523,14 @@ def run_python_adhoc(payload: schemas.PythonRunRequest, request: Request, db: Se
 def run_sql_query(payload: schemas.SqlQueryRequest, request: Request, db: Session = Depends(get_db),
                    current: models.User = Depends(security.require_role("editor"))):
     from .task_runners import run_sql
-    from .catalog import resolve_table_names, referenced_table_names, substitute_params
+    from .catalog import resolve_table_names, referenced_table_names, resolve_metrics, substitute_params
     sql_with_params = substitute_params(payload.sql, payload.params)
     for name in referenced_table_names(sql_with_params, db):
         _require_table_access(name, current, db)
-    resolved_sql = resolve_table_names(sql_with_params, db, current.role)
-    success, logs, output = run_sql(resolved_sql, {"limit": payload.limit, "_timeout": 300})
+    resolved_sql = resolve_table_names(resolve_metrics(sql_with_params, db), db, current.role)
+    success, logs, output = run_sql(resolved_sql, {
+        "limit": payload.limit, "_timeout": 300, "_operation_id": payload.operation_id,
+    })
     _audit(db, current, "sql.query", details={"sql": payload.sql[:500], "params": payload.params}, request=request)
     if not success:
         raise HTTPException(400, f"Query failed - see logs: {logs[-2000:]}")
@@ -2341,6 +2563,97 @@ def list_audit_logs(db: Session = Depends(get_db), current: models.User = Depend
         "id": l.id, "username": l.username, "action": l.action, "resource": l.resource,
         "details": l.details or {}, "timestamp": l.timestamp.isoformat(),
     } for l in logs]
+
+
+# --- operation cancellation: stop a running query, upload, or job ---
+
+@app.post("/api/operations/{operation_id}/cancel")
+def cancel_operation_endpoint(operation_id: str, request: Request, db: Session = Depends(get_db),
+                               current: models.User = Depends(security.require_role("editor"))):
+    """Terminates the underlying subprocess for a running operation (SQL query, table
+    upload, ingestion, Spark job). Returns cancelled=False if nothing was running under
+    that id - e.g. it already finished, which is not an error."""
+    from .task_runners import cancel_operation
+    cancelled = cancel_operation(operation_id)
+    _audit(db, current, "operation.cancel", resource=operation_id, details={"cancelled": cancelled}, request=request)
+    return {"cancelled": cancelled, "operation_id": operation_id}
+
+
+@app.get("/api/operations")
+def list_running_operations_endpoint(current: models.User = Depends(security.require_role("viewer"))):
+    from .task_runners import list_running_operations
+    return {"running": list_running_operations()}
+
+
+@app.get("/api/diagnostics")
+def diagnostics(current: models.User = Depends(security.require_role("editor"))):
+    """Checks each dependency Spark-backed features need, so a failing SQL query or
+    upload can be traced to a specific cause instead of a generic error."""
+    import shutil as shutil_mod
+    import subprocess as sp
+    results = {}
+
+    results["java_home"] = os.getenv("JAVA_HOME") or "(not set)"
+    results["java_found"] = bool(shutil_mod.which("java"))
+    try:
+        v = sp.run(["java", "-version"], capture_output=True, text=True, timeout=15)
+        results["java_version"] = (v.stdout + v.stderr).strip().splitlines()[0] if (v.stdout or v.stderr) else "unknown"
+    except Exception as e:
+        results["java_version"] = f"error: {e}"
+
+    results["spark_submit_found"] = bool(shutil_mod.which("spark-submit"))
+    results["spark_master_url"] = SPARK_MASTER_URL if "SPARK_MASTER_URL" in globals() else os.getenv("SPARK_MASTER_URL", "")
+
+    import urllib.request as urlreq
+    try:
+        with urlreq.urlopen("http://spark-master:8080/json/", timeout=5) as r:
+            data = json.loads(r.read().decode())
+        results["spark_master_reachable"] = True
+        results["spark_workers_alive"] = len([w for w in data.get("workers", []) if w.get("state") == "ALIVE"])
+    except Exception as e:
+        results["spark_master_reachable"] = False
+        results["spark_master_error"] = str(e)
+        results["spark_workers_alive"] = 0
+
+    for path in ["/jobs", "/data", "/notebooks"]:
+        results[f"path_{path.strip('/')}_exists"] = os.path.isdir(path)
+        results[f"path_{path.strip('/')}_writable"] = os.access(path, os.W_OK)
+
+    try:
+        with urlreq.urlopen("https://repo1.maven.org/maven2/", timeout=8) as r:
+            results["maven_reachable"] = r.status == 200
+    except Exception as e:
+        results["maven_reachable"] = False
+        results["maven_error"] = str(e)
+
+    results["ivy_cache_present"] = os.path.isdir(os.path.expanduser("~/.ivy2"))
+    return results
+
+
+# --- edition / license (Business tier, see app/ee/licensing.py) ---
+
+@app.get("/api/license")
+def get_license(db: Session = Depends(get_db), current: models.User = Depends(security.require_role("viewer"))):
+    return licensing.status(db)
+
+
+@app.post("/api/license")
+def install_license(payload: dict, request: Request, db: Session = Depends(get_db),
+                    current: models.User = Depends(security.require_role("admin"))):
+    try:
+        st = licensing.install(db, str(payload.get("key", "")))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    _audit(db, current, "license.install", details={"customer": st.get("customer"), "edition": st.get("edition")}, request=request)
+    return st
+
+
+@app.delete("/api/license")
+def remove_license(request: Request, db: Session = Depends(get_db),
+                   current: models.User = Depends(security.require_role("admin"))):
+    licensing.remove(db)
+    _audit(db, current, "license.remove", request=request)
+    return licensing.status(db)
 
 
 @app.get("/api/health")

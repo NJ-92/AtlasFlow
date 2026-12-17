@@ -1,0 +1,24 @@
+AtlasFlow
+Copyright 2026 [AtlasFlow legal entity name]
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE), except for
+the files under backend/app/ee/, which are licensed under the AtlasFlow Commercial
+License (see backend/app/ee/LICENSE).
+
+This product includes or runs alongside software developed by third parties, including:
+
+  - Apache Spark, Copyright The Apache Software Foundation (Apache-2.0)
+  - Delta Lake, Copyright The Delta Lake Project Authors (Apache-2.0)
+  - MLflow, Copyright Databricks, Inc. and MLflow contributors (Apache-2.0)
+  - PostgreSQL, Copyright The PostgreSQL Global Development Group (PostgreSQL License)
+  - Eclipse Temurin / OpenJDK (GPLv2 with Classpath Exception), Copyright Oracle and/or
+    its affiliates and the Eclipse Adoptium contributors
+  - FastAPI, SQLAlchemy, Pydantic, Uvicorn, React, Vite and the other packages listed
+    in LICENSES/THIRD_PARTY_NOTICES.md, under their respective licenses
+  - Inter and IBM Plex Mono typefaces (SIL Open Font License 1.1)
+
+"Databricks" and "Delta Lake" are trademarks of their respective owners. AtlasFlow is
+not affiliated with or endorsed by Databricks, Inc. or The Linux Foundation.
+
+The full license audit, including every bundled package and version, is in
+LICENSES/THIRD_PARTY_NOTICES.md.

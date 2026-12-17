@@ -29,6 +29,24 @@ def referenced_table_names(sql: str, db: Session) -> list:
     return found
 
 
+_METRIC_PATTERN = re.compile(r"\{\{\s*metric:([a-zA-Z_][a-zA-Z0-9_]*)\s*\}\}")
+
+
+def resolve_metrics(sql: str, db: Session) -> str:
+    """Expands every `{{metric:name}}` token to that Metric's stored SQL expression -
+    same placeholder style as `{{secret:name}}`. Applied before resolve_table_names so a
+    metric's expression (which may itself reference a table name) still gets resolved.
+    An unknown metric name is left untouched rather than erroring, so a typo surfaces as
+    a normal SQL error from Spark rather than a confusing substitution-layer failure."""
+    if "{{" not in sql:
+        return sql
+    names = set(_METRIC_PATTERN.findall(sql))
+    if not names:
+        return sql
+    metrics = {m.name: m.sql_expression for m in db.query(models.Metric).filter(models.Metric.name.in_(names)).all()}
+    return _METRIC_PATTERN.sub(lambda m: metrics.get(m.group(1), m.group(0)), sql)
+
+
 def resolve_table_names(sql: str, db: Session, user_role: str = None) -> str:
     """Substitutes catalog table names for their storage path. When `user_role` is given,
     also applies row-level filters and column masking configured on the table (see
@@ -47,6 +65,10 @@ def resolve_table_names(sql: str, db: Session, user_role: str = None) -> str:
     return sql
 
 
+class CatalogError(ValueError):
+    """A query can't be safely resolved against the catalog (mapped to HTTP 400)."""
+
+
 def _secured_reference(t, user_role: str) -> str:
     from .security import ROLE_RANK
 
@@ -60,15 +82,32 @@ def _secured_reference(t, user_role: str) -> str:
     if filter_expr:
         base = f'(SELECT * FROM {base} WHERE {filter_expr})'
 
-    mask_exprs = []
+    masked = set()
     for m in (t.masked_columns or []):
         required_rank = ROLE_RANK.get(m.get("unmask_role", "admin"), 2)
         if user_rank < required_rank:
-            mask_exprs.append(f'NULL AS `{m["column"]}`')
-    if mask_exprs:
-        base = f'(SELECT * REPLACE({", ".join(mask_exprs)}) FROM {base})'
+            masked.add(m["column"])
+    if masked:
+        # Open-source Spark SQL has no `SELECT * REPLACE(...)` (that is Databricks-only
+        # syntax), so build an explicit projection from the catalog's column list.
+        # Fails closed: if the column list is unknown, the query is refused rather than
+        # risking an unmasked column. Columns added to the table after it was registered
+        # are left out of the projection (hidden, never leaked) until it is re-registered.
+        cols = [c for c in (t.columns or []) if c.get("name")]
+        if not cols:
+            raise CatalogError(
+                f"Table '{t.name}' has masked columns but no recorded schema; re-register it before querying"
+            )
+        proj = []
+        for c in cols:
+            name = c["name"].replace("`", "``")
+            if c["name"] in masked:
+                proj.append(f'CAST(NULL AS {c.get("type") or "string"}) AS `{name}`')
+            else:
+                proj.append(f'`{name}`')
+        base = f'(SELECT {", ".join(proj)} FROM {base})'
 
-    if filter_expr or mask_exprs:
+    if filter_expr or masked:
         return f'{base} AS `{t.name}`'
     return base
 

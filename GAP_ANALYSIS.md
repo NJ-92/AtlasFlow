@@ -25,7 +25,7 @@ An honest, categorized comparison. ✅ = present, ⚠️ = partially present / b
 
 | Databricks capability | AtlasFlow | Notes |
 |---|---|---|
-| Object storage (S3/ADLS/GCS) | ✅ | MinIO, S3-compatible |
+| Object storage (S3/ADLS/GCS) | ⚠️ | Local `lake-data` volume (MinIO removed for AGPL reasons); cloud object stores via Spark's S3A/ABFS connectors |
 | Delta Lake (ACID transactions, schema enforcement) | ✅ | Real `delta-spark` integration, auto-attached to every `spark_submit`/`sql` task — ACID writes, `MERGE`, schema enforcement |
 | Time travel / `DESCRIBE HISTORY` | ✅ | Real Delta Lake feature — `versionAsOf` reads, full transaction history (see `spark_jobs/delta_example.py`) |
 | Auto Loader (incremental file ingestion) | ⚠️ | The Data tab onboards a file as a one-time batch load into a Delta table; no incremental/streaming ingestion of new files landing in a folder |
@@ -59,7 +59,7 @@ An honest, categorized comparison. ✅ = present, ⚠️ = partially present / b
 
 | Databricks capability | AtlasFlow | Notes |
 |---|---|---|
-| MLflow experiment tracking | ✅ | Real MLflow server (`docker-compose.yml`), artifacts stored in MinIO |
+| MLflow experiment tracking | ✅ | Real MLflow server (`docker-compose.yml`), artifacts on the `mlflow-data` volume |
 | Model registry + versioning | ✅ | Real MLflow model registry — `mlflow.sklearn.log_model(..., registered_model_name=...)` |
 | Model serving endpoints | ⚠️ | Real serving via `mlflow models serve`, deployable and testable from the Models tab, proxied through the API — single-instance only, no rolling updates/replicas/autoscaling of the serving layer itself |
 | Feature Store | ⚠️ | Tables can be tagged as feature tables (entity key + timestamp key) and browsed in the Feature Store tab; `point_in_time_join.py` does correct point-in-time joins — no online/low-latency serving layer, no automatic feature computation pipelines |
@@ -85,7 +85,7 @@ An honest, categorized comparison. ✅ = present, ⚠️ = partially present / b
 | Audit logging | ❌ | ✅ Every mutating action logged with user + timestamp |
 | SSO / SAML / SCIM | ⚠️ | All three now implemented: OIDC (Okta/Azure AD/Google Workspace/Auth0), SAML 2.0 (via python3-saml, real XML signature validation), and SCIM 2.0 provisioning (list/create/update/deactivate). Honest caveat: SAML and SCIM are written correctly to spec but haven't been exercised against a live IdP in this environment (no network access here to test) — validate against your actual provider before relying on them |
 | IP access lists / network policies | ❌ | ❌ Still missing — handle at reverse-proxy/firewall layer |
-| Encryption at rest (customer-managed keys) | ❌ | ⚠️ Secrets encrypted; data-at-rest for MinIO/Postgres depends on your deployment (not app-managed) |
+| Encryption at rest (customer-managed keys) | ❌ | ⚠️ Secrets encrypted; data-at-rest for the data volumes/Postgres depends on your deployment (not app-managed) |
 | Personal access tokens scoped to specific operations | ❌ | ⚠️ JWTs carry a role, not per-operation scoping |
 
 ## Operations & cost

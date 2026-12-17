@@ -1,3 +1,4 @@
+from datetime import datetime
 from typing import Optional, List, Dict, Any
 from pydantic import BaseModel, Field
 
@@ -38,7 +39,7 @@ class SecretCreate(BaseModel):
 class SecretOut(BaseModel):
     id: str
     name: str
-    created_at: str
+    created_at: datetime
 
     class Config:
         from_attributes = True
@@ -50,7 +51,7 @@ class AuditLogOut(BaseModel):
     action: str
     resource: Optional[str]
     details: Dict[str, Any]
-    timestamp: str
+    timestamp: datetime
 
     class Config:
         from_attributes = True
@@ -69,7 +70,7 @@ class TableOut(BaseModel):
     is_feature_table: bool = False
     entity_key: Optional[str] = None
     timestamp_key: Optional[str] = None
-    created_at: str
+    created_at: datetime
 
     class Config:
         from_attributes = True
@@ -97,7 +98,7 @@ class VolumeOut(BaseModel):
     name: str
     description: str
     visibility: str
-    created_at: str
+    created_at: datetime
 
     class Config:
         from_attributes = True
@@ -132,7 +133,7 @@ class AlertOut(BaseModel):
     is_paused: bool
     last_status: str
     last_value: Optional[str]
-    last_checked_at: Optional[str]
+    last_checked_at: Optional[datetime]
 
     class Config:
         from_attributes = True
@@ -143,7 +144,7 @@ class AlertHistoryOut(BaseModel):
     status: str
     value: Optional[str]
     message: str
-    checked_at: str
+    checked_at: datetime
 
     class Config:
         from_attributes = True
@@ -169,7 +170,7 @@ class GenieHistoryOut(BaseModel):
     generated_sql: Optional[str]
     success: bool
     row_count: Optional[int]
-    created_at: str
+    created_at: datetime
 
 
 class NotebookFile(BaseModel):
@@ -192,7 +193,7 @@ class CommentOut(BaseModel):
     id: str
     username: Optional[str]
     text: str
-    created_at: str
+    created_at: datetime
 
     class Config:
         from_attributes = True
@@ -219,7 +220,12 @@ class IngestionSourceOut(BaseModel):
     id: str
     name: str
     source_type: str
-    created_at: str
+    sync_mode: str
+    watermark_column: Optional[str] = None
+    last_watermark_value: Optional[str] = None
+    target_table_name: Optional[str] = None
+    last_synced_at: Optional[datetime] = None
+    created_at: datetime
 
 
 class IngestionPreviewRequest(BaseModel):
@@ -230,6 +236,8 @@ class IngestionRunRequest(BaseModel):
     query: Optional[str] = None  # JDBC: table name or subquery
     table_name: str
     visibility: str = "public"
+    sync_mode: str = "full"  # "full" | "incremental"
+    watermark_column: Optional[str] = None  # required if sync_mode is "incremental" and source is JDBC
 
 
 class LakebaseColumn(BaseModel):
@@ -250,8 +258,8 @@ class LakebaseTableOut(BaseModel):
     description: str
     row_count: int = 0
     synced_table_name: Optional[str] = None
-    last_synced_at: Optional[str] = None
-    created_at: str
+    last_synced_at: Optional[datetime] = None
+    created_at: datetime
 
 
 class LakebaseRowInsert(BaseModel):
@@ -269,7 +277,7 @@ class ShareOut(BaseModel):
     description: str
     table_count: int = 0
     recipient_count: int = 0
-    created_at: str
+    created_at: datetime
 
 
 class ShareAddTable(BaseModel):
@@ -285,7 +293,7 @@ class RecipientOut(BaseModel):
     id: str
     name: str
     bearer_token: Optional[str] = None  # only populated once, at creation
-    created_at: str
+    created_at: datetime
 
 
 class AIGatewayRouteCreate(BaseModel):
@@ -304,7 +312,7 @@ class AIGatewayRouteOut(BaseModel):
     api_key_secret_name: str
     requests_per_minute: int
     is_enabled: bool
-    created_at: str
+    created_at: datetime
 
 
 class AIGatewayChatRequest(BaseModel):
@@ -324,7 +332,7 @@ class AIGatewayLogOut(BaseModel):
     success: bool
     latency_ms: Optional[int]
     error: Optional[str]
-    created_at: str
+    created_at: datetime
 
 
 class RowFilterSet(BaseModel):
@@ -341,6 +349,22 @@ class ColumnMaskRemove(BaseModel):
     column: str
 
 
+class MetricCreate(BaseModel):
+    name: str
+    description: str = ""
+    sql_expression: str
+    base_table_name: Optional[str] = None
+
+
+class MetricOut(BaseModel):
+    id: str
+    name: str
+    description: str
+    sql_expression: str
+    base_table_name: Optional[str]
+    created_at: datetime
+
+
 class GitRepoCreate(BaseModel):
     name: str
     remote_url: str
@@ -353,10 +377,10 @@ class GitRepoOut(BaseModel):
     name: str
     remote_url: str
     branch: str
-    last_synced_at: Optional[str]
+    last_synced_at: Optional[datetime]
     last_sync_status: str
     last_sync_error: Optional[str]
-    created_at: str
+    created_at: datetime
 
 
 class GitCommitRequest(BaseModel):
@@ -374,9 +398,9 @@ class PATOut(BaseModel):
     name: str
     scopes: List[str]
     token: Optional[str] = None  # only populated once, at creation
-    expires_at: Optional[str]
-    last_used_at: Optional[str]
-    created_at: str
+    expires_at: Optional[datetime]
+    last_used_at: Optional[datetime]
+    created_at: datetime
 
 
 class GrantCreate(BaseModel):
@@ -398,7 +422,7 @@ class DashboardOut(BaseModel):
     id: str
     name: str
     tiles: List[Dict[str, Any]]
-    created_at: str
+    created_at: datetime
 
 
 class ModelDeployRequest(BaseModel):
@@ -412,7 +436,7 @@ class ModelDeploymentOut(BaseModel):
     model_version: str
     port: int
     status: str
-    created_at: str
+    created_at: datetime
 
     class Config:
         from_attributes = True
@@ -447,6 +471,7 @@ class SqlQueryRequest(BaseModel):
     sql: str
     limit: int = 200
     params: Dict[str, str] = Field(default_factory=dict)
+    operation_id: Optional[str] = None  # client-generated id, used to cancel this run
 
 
 class SqlQueryResult(BaseModel):
@@ -473,6 +498,7 @@ class ClusterPolicyCreate(BaseModel):
     max_timeout_seconds: Optional[int] = None
     max_retries: Optional[int] = None
     allowed_task_types: Optional[List[str]] = None
+    max_cost_usd: Optional[str] = None  # enforced hard cap, checked between DAG layers mid-run
 
 
 class ClusterPolicyOut(BaseModel):
@@ -482,7 +508,8 @@ class ClusterPolicyOut(BaseModel):
     max_timeout_seconds: Optional[int]
     max_retries: Optional[int]
     allowed_task_types: Optional[List[str]]
-    created_at: str
+    max_cost_usd: Optional[str]
+    created_at: datetime
 
 
 class PipelineTableIn(BaseModel):
@@ -513,7 +540,7 @@ class PipelineOut(BaseModel):
     schedule_cron: Optional[str]
     is_paused: bool
     last_run_status: str
-    last_run_at: Optional[str]
+    last_run_at: Optional[datetime]
     tables: List[PipelineTableOut] = Field(default_factory=list)
 
 
@@ -543,8 +570,8 @@ class TaskRunOut(BaseModel):
     task_key: str
     status: str
     attempt: int
-    started_at: Optional[str]
-    finished_at: Optional[str]
+    started_at: Optional[datetime]
+    finished_at: Optional[datetime]
     logs: str
     output: Dict[str, Any] = Field(default_factory=dict)
 
@@ -557,8 +584,8 @@ class WorkflowRunOut(BaseModel):
     workflow_id: str
     status: str
     triggered_by: str
-    started_at: Optional[str]
-    finished_at: Optional[str]
+    started_at: Optional[datetime]
+    finished_at: Optional[datetime]
     task_runs: List[TaskRunOut] = []
 
     class Config:

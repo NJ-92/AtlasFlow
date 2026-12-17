@@ -24,11 +24,11 @@ def _compare(value: float, operator: str, threshold: float) -> bool:
 
 def evaluate_alert(db: Session, alert: models.Alert):
     from .task_runners import run_sql
-    from .catalog import resolve_table_names
+    from .catalog import resolve_table_names, resolve_metrics
 
     was_triggered = alert.last_status == "triggered"
     creator = db.query(models.User).get(alert.created_by) if alert.created_by else None
-    resolved_sql = resolve_table_names(alert.sql, db, creator.role if creator else None)
+    resolved_sql = resolve_table_names(resolve_metrics(alert.sql, db), db, creator.role if creator else None)
     success, logs, output = run_sql(resolved_sql, {"limit": 1, "_timeout": 120})
 
     if not success:

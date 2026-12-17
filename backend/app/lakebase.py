@@ -38,6 +38,8 @@ def create_table(db: Session, name: str, columns: list):
     col_defs = ["id SERIAL PRIMARY KEY"]
     for col in columns:
         _validate_identifier(col["name"], "column name")
+        if col["name"].lower() == "id":
+            raise ValueError("'id' is reserved: every Lakebase table gets an auto-increment id primary key")
         col_type = col["type"].lower()
         if col_type not in ALLOWED_TYPES:
             raise ValueError(f"Column type '{col_type}' not allowed - use one of {sorted(ALLOWED_TYPES)}")
